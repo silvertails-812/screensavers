@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><title>Code Ocean</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;opacity:0;transition:opacity 2s}
+#clock{position:fixed;right:0;bottom:0;--u:10px;font-family:Consolas,"Cascadia Mono","Courier New",monospace;text-align:right;color:#b9ffd8;text-shadow:0 0 8px #3f9,0 0 22px #0a6;pointer-events:none;opacity:0;transition:opacity 3s,transform 20s linear}
+#clock .t{font-size:calc(var(--u)*6);font-weight:700;letter-spacing:.06em}
+#clock .d{font-size:calc(var(--u)*1.6);letter-spacing:.3em;opacity:.8;margin-top:calc(var(--u)*.4)}
+</style></head><body>
+<canvas id="c"></canvas>
+<div id="clock"><div class="t"></div><div class="d"></div></div>
+<script>
+(() => {
+const Q = new URLSearchParams(location.search);
+const DPR = 1;
+const cv = document.getElementById('c'), cx = cv.getContext('2d', { alpha: false, desynchronized: true }), clockEl = document.getElementById('clock');
+const R2 = Math.PI * 2, clamp = (x, a, b) => Math.max(a, Math.min(b, x)), lerp = (a, b, t) => a + (b - a) * t;
+const mod = (a, n) => ((a % n) + n) % n, fract = x => x - Math.floor(x), ease = t => t * t * (3 - 2 * t);
+const mk = (w, h, o) => { const c = document.createElement('canvas'); c.width = Math.max(1, Math.ceil(w)); c.height = Math.max(1, Math.ceil(h)); return c; };
+const hash = (a, b, c) => (((a * 73856093) ^ (b * 19349663) ^ (c * 83492791)) >>> 0);
+
+let W, WH, H, MONS = [], refM, CU = 10;
+let cols, rows, cellW, cellH, ox, oy, loC, lo, txt, tx, fx, flat = {};
+let Lm, CH, CR, CG, CB, rain, count = 0;
+const SCENE_LEN = 70, BLEND = 4;
+const FONT = '"Cascadia Mono",Consolas,"MS Gothic","Malgun Gothic",monospace';
+const BINS = [[' '], ['.', ',', '`'], [':', ';', "'"], ['-', '~', '^', '"'], ['=', '+', '*', 'x'], ['i', 'l', '!', '1', 't'], ['o', 'c', 'e', 'z', 'n'], ['0', 'O', 'Q', 'D', 'U'], ['8', 'B', '&', '$', 'S'], ['#', '%', '@', 'M', 'W']];
+const RAINCH = 'ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789:.=*+-<>|ZT'.split('');
+const CODE = `# [ocean]  scene = (cols x rows) / cell
+WHALE_LEN, WHALE_HZ = 1.60, 0.21      # tail beat
+JELLY_N,  PULSE_HZ  = 4, 0.50
+CLOWN = dict(n=14, orange=rgb(255,122,22), stripe=rgb(250,248,240))
+RAMP  = " .:-=+*#%@"                    # dark -> bright
+EDGE  = {"|": 90, "/": 135, "-": 0, "\\\\": 45}
+
+def luminance(r, g, b):
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+def to_ascii(frame, cols, rows):
+    gx, gy = sobel(frame)
+    if hypot(gx, gy) > 0.11:             # edge -> directional glyph
+        return EDGE_GLYPH[orient(gx, gy)]
+    return RAMP[int(lum * (len(RAMP) - 1))]
+
+def matrix_rain(cols, rows, density=0.12):
+    head = rng.uniform(-rows, 0, cols)
+    speed = rng.uniform(8, 26, cols)     # rows per second
+    return head, speed
+
+# every letter is placed on purpose
+`;
+
+/* ---------- 빌드 ---------- */
+function build() {
+  const cw = Math.round(innerWidth * DPR), ch = Math.round(innerHeight * DPR);
+  cv.width = W = cw; cv.height = WH = ch;
+  let mons = [{ x: 0, y: 0, w: cw, h: ch }];
+  const PRM = Q.get('mons');
+  if (PRM) { const raw = PRM.split(';').map(q => q.split(',').map(Number)).filter(q => q.length === 4 && q.every(isFinite)); if (raw.length) { const sc = cw / Math.max(...raw.map(q => q[0] + q[2])); mons = raw.map(q => ({ x: q[0] * sc, y: q[1] * sc, w: q[2] * sc, h: q[3] * sc })); } }
+  MONS = mons;
+  const topY = Math.min(...mons.map(m => m.y)), row = mons.filter(m => m.y <= topY + m.h * 0.5).sort((a, b) => a.x + a.w / 2 - (b.x + b.w / 2));
+  refM = row[Math.floor((row.length - 1) / 2)]; H = Math.round(refM.h);
+  cx.beginPath(); for (const m of MONS) cx.rect(m.x, m.y, m.w, m.h); cx.clip();
+  // 글자 칸 크기: 총 칸 수를 제한
+  const maxCells = parseInt(Q.get('cells')) || 20000;
+  cellH = Math.max(Math.round(H / 80), Math.ceil(Math.sqrt(W * WH / (maxCells * 0.55)))); cellH = Math.max(cellH, 11); cellW = Math.round(cellH * 0.55);
+  cols = Math.floor(W / cellW); rows = Math.floor(WH / cellH); ox = (W - cols * cellW) / 2; oy = (WH - rows * cellH) / 2;
+  loC = mk(cols, rows); lo = loC.getContext('2d', { willReadFrequently: true });
+  txt = mk(W, WH); tx = txt.getContext('2d');
+  const n = cols * rows; Lm = new Float32Array(n); CH = new Array(n).fill(' '); CR = new Uint8Array(n); CG = new Uint8Array(n); CB = new Uint8Array(n);
+  rain = Array.from({ length: cols }, () => ({ head: -Math.random() * rows * 1.5, speed: 7 + Math.random() * 22, len: 8 + Math.random() * 20, wait: Math.random() * 12 }));
+  resetAtlas();
+  const vig = mk(512, 288), g = vig.getContext('2d'), gr = g.createRadialGradient(256, 144, 120, 256, 144, 320); gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(1, 'rgba(0,0,0,.65)'); g.fillStyle = gr; g.fillRect(0, 0, 512, 288);
+  const sl = mk(1, 3); sl.getContext('2d').fillStyle = 'rgba(0,0,0,.16)'; sl.getContext('2d').fillRect(0, 0, 1, 1);
+  fx = { vig, b1: mk(W / 4, WH / 4), b2: mk(W / 12, WH / 12), scan: cx.createPattern(sl, 'repeat') };
+  { const cm = mons.slice().sort((a, b) => (b.x + b.w) - (a.x + a.w) || (b.y + b.h) - (a.y + a.h))[0], f = innerWidth / cw;
+    CU = cm.h * f / 100; clockEl.style.setProperty('--u', CU + 'px');
+    clockEl.style.right = (innerWidth - (cm.x + cm.w) * f + cm.w * f * 0.05) + 'px'; clockEl.style.bottom = (innerHeight - (cm.y + cm.h) * f + cm.h * f * 0.07) + 'px'; }
+  if (Q.get('fade') === '0') { cv.style.transition = 'none'; clockEl.style.transition = 'none'; }
+  cv.style.opacity = 1; clockEl.style.opacity = 1;
+}
+
+/* ---------- 글자 스프라이트 ---------- */
+const LV = [0, 70, 125, 175, 220, 255];
+const qi = v => { let b = 0, d = 999; for (let i = 0; i < 6; i++) { const e = Math.abs(v - LV[i]); if (e < d) { d = e; b = i; } } return b; };
+let atlas, ax, aSW, aSH, aCols, aN, aRows;
+function resetAtlas() { aSW = cellW + 2; aSH = cellH + 2; aCols = Math.floor(2048 / aSW); aRows = Math.floor(2048 / aSH); aN = 0; flat = {}; atlas = mk(2048, 2048); ax = atlas.getContext('2d'); ax.textAlign = 'center'; ax.textBaseline = 'middle'; ax.font = `bold ${Math.round(cellH * 0.98)}px ${FONT}`; }
+function sprite(ch, r, g, b) {
+  const key = ch + qi(r) + qi(g) + qi(b); let s = flat[key]; if (s) return s;
+  if (aN >= aCols * aRows) resetAtlas();
+  const sx = (aN % aCols) * aSW, sy = Math.floor(aN / aCols) * aSH; aN++;
+  ax.fillStyle = `rgb(${LV[qi(r)]},${LV[qi(g)]},${LV[qi(b)]})`; ax.fillText(ch, sx + aSW / 2, sy + aSH / 2 + cellH * 0.04);
+  return flat[key] = [sx, sy];
+}
+
+/* ---------- 장면: 바다 ---------- */
+function jelly(g, x, y, r, t, ph, hue) {
+  const pulse = 1 + 0.14 * Math.sin(t * 3 + ph), rr = r * pulse, hh = r * 0.85 / pulse;
+  for (let k = 0; k < 9; k++) {
+    const ang = (k - 4) / 4 * 0.9, bx = x + Math.sin(ang) * rr * 0.9; g.beginPath(); g.moveTo(bx, y);
+    for (let i = 1; i <= 8; i++) g.lineTo(bx + Math.sin(t * 2 + ph + i * 0.7 + k) * r * 0.16 * i / 3, y + i * r * 0.28);
+    g.strokeStyle = `hsla(${hue + k * 6},100%,70%,0.55)`; g.lineWidth = Math.max(2, r * 0.045); g.stroke();
+  }
+  const gr = g.createRadialGradient(x, y - hh * 0.2, rr * 0.1, x, y, rr * 1.05); gr.addColorStop(0, `hsla(${hue},100%,92%,1)`); gr.addColorStop(0.5, `hsla(${hue + 20},100%,65%,0.95)`); gr.addColorStop(1, `hsla(${hue + 40},100%,45%,0.5)`);
+  g.fillStyle = gr; g.beginPath(); g.ellipse(x, y, rr, hh, 0, Math.PI, 0); g.quadraticCurveTo(x, y + hh * 0.35, x - rr, y); g.fill();
+  g.strokeStyle = `hsla(${hue},100%,88%,0.9)`; g.lineWidth = Math.max(2, r * 0.04); g.beginPath(); g.ellipse(x, y, rr, hh, 0, Math.PI, 0); g.stroke();
+}
+function clown(g, x, y, s, dir, t, ph) {
+  g.save(); g.translate(x, y); g.scale(dir, 1);
+  const fl = Math.sin(t * 9 + ph) * 0.35;
+  g.fillStyle = 'rgb(238,86,18)'; g.beginPath(); g.moveTo(-s * 0.85, 0); g.lineTo(-s * 1.55, -s * (0.5 + fl)); g.lineTo(-s * 1.55, s * (0.5 - fl)); g.closePath(); g.fill();
+  g.fillStyle = 'rgb(255,128,28)'; g.beginPath(); g.ellipse(0, 0, s, s * 0.58, 0, 0, R2); g.fill();
+  g.beginPath(); g.moveTo(-s * 0.1, -s * 0.5); g.quadraticCurveTo(s * 0.2, -s * 1.0, s * 0.55, -s * 0.5); g.fillStyle = 'rgb(238,86,18)'; g.fill();
+  for (const bx of [0.45, -0.1, -0.62]) { g.fillStyle = 'rgb(250,248,240)'; g.beginPath(); g.ellipse(s * bx, 0, s * (bx === 0.45 ? 0.14 : 0.12), s * 0.56, 0, 0, R2); g.fill(); g.strokeStyle = 'rgba(20,10,30,.8)'; g.lineWidth = Math.max(1, s * 0.05); g.stroke(); }
+  g.fillStyle = '#000'; g.beginPath(); g.arc(s * 0.72, -s * 0.12, s * 0.07, 0, R2); g.fill(); g.restore();
+}
+function whale(g, x, y, L, dir, t) {
+  const h = L * 0.17, fl = Math.sin(t * 1.3) * 0.3;
+  g.save(); g.translate(x, y); g.scale(dir, 1);
+  const gr = g.createLinearGradient(0, -h, 0, h); gr.addColorStop(0, 'rgb(70,125,175)'); gr.addColorStop(0.55, 'rgb(110,160,205)'); gr.addColorStop(0.62, 'rgb(190,225,245)'); gr.addColorStop(1, 'rgb(225,245,255)');
+  g.fillStyle = gr; g.beginPath(); g.moveTo(L * 0.5, 0);
+  g.bezierCurveTo(L * 0.5, -h * 0.9, L * 0.1, -h * 1.05, -L * 0.2, -h * 0.55); g.bezierCurveTo(-L * 0.35, -h * 0.35, -L * 0.42, -h * 0.12, -L * 0.5, 0);
+  g.bezierCurveTo(-L * 0.42, h * 0.15, -L * 0.3, h * 0.4, -L * 0.2, h * 0.55); g.bezierCurveTo(L * 0.1, h * 1.05, L * 0.5, h * 0.75, L * 0.5, 0); g.fill();
+  g.fillStyle = 'rgb(95,150,200)'; g.beginPath(); g.moveTo(-L * 0.49, 0); g.quadraticCurveTo(-L * 0.62, -h * (1.0 + fl), -L * 0.74, -h * (0.9 + fl)); g.quadraticCurveTo(-L * 0.62, -h * (0.25 + fl * 0.4), -L * 0.55, 0);
+  g.quadraticCurveTo(-L * 0.62, h * (0.3 - fl * 0.4), -L * 0.74, h * (0.8 - fl)); g.quadraticCurveTo(-L * 0.62, h * (0.95 - fl), -L * 0.49, 0); g.fill();
+  g.strokeStyle = 'rgba(30,70,110,.55)'; g.lineWidth = Math.max(2, L * 0.006); for (let i = 0; i < 12; i++) { const px = L * (0.38 - i * 0.045); g.beginPath(); g.moveTo(px, h * 0.45 + i * 0.4); g.lineTo(px - L * 0.04, h * 0.75 - i * 1.2); g.stroke(); }
+  g.fillStyle = 'rgb(20,40,70)'; g.beginPath(); g.arc(L * 0.36, -h * 0.05, h * 0.075, 0, R2); g.fill();
+  g.fillStyle = 'rgb(70,120,170)'; g.beginPath(); g.moveTo(L * 0.14, h * 0.4); g.quadraticCurveTo(L * 0.02, h * 1.2, -L * 0.1, h * 1.05); g.quadraticCurveTo(L * 0.05, h * 0.55, L * 0.14, h * 0.4); g.fill();
+  g.restore();
+}
+function sceneOcean(g, t) {
+  const S = H;
+  let gr = g.createLinearGradient(0, 0, 0, WH); gr.addColorStop(0, 'rgb(14,66,96)'); gr.addColorStop(0.45, 'rgb(4,30,56)'); gr.addColorStop(1, 'rgb(1,8,18)'); g.fillStyle = gr; g.fillRect(0, 0, W, WH);
+  g.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 11; i++) { const x0 = (i + 0.5) / 11 * W + Math.sin(t * 0.12 + i * 1.7) * S * 0.25, wd = S * (0.05 + 0.05 * (i % 3)), sk = S * 0.55, a = 0.07 + 0.05 * Math.sin(t * 0.5 + i);
+    const lg = g.createLinearGradient(x0, 0, x0 + sk, WH * 0.9); lg.addColorStop(0, `rgba(150,230,255,${a})`); lg.addColorStop(1, 'rgba(150,230,255,0)'); g.fillStyle = lg;
+    g.beginPath(); g.moveTo(x0 - wd * 0.4, 0); g.lineTo(x0 + wd * 0.4, 0); g.lineTo(x0 + sk + wd * 1.4, WH * 0.9); g.lineTo(x0 + sk - wd * 1.4, WH * 0.9); g.closePath(); g.fill(); }
+  g.globalCompositeOperation = 'source-over';
+  // 먼 물고기 떼(어두운 점)
+  g.fillStyle = 'rgba(120,190,230,.5)';
+  for (let i = 0; i < 38; i++) { const a = t * 0.18 + i * 0.5, px = mod(W * 0.2 + t * S * 0.06 * 1.0 + Math.cos(a) * S * 0.4 + i * 14, W + 200) - 100, py = WH * 0.3 + Math.sin(a * 1.3 + i) * S * 0.12 + (i % 5) * S * 0.02; g.beginPath(); g.ellipse(px, py, S * 0.012, S * 0.005, 0, 0, R2); g.fill(); }
+  // 고래
+  { const L = S * 1.7, cyc = 90, u = mod(t, cyc) / cyc, x = lerp(-L * 0.8, W + L * 0.8, u), y = WH * 0.32 + Math.sin(t * 0.3) * S * 0.07; whale(g, x, y, L, 1, t); }
+  // 해파리
+  for (let i = 0; i < Math.max(4, Math.round(W / S * 2.2)); i++) { const hue = [310, 180, 285, 330, 160][i % 5], x = mod((i + 0.4) / Math.max(4, Math.round(W / S * 2.2)) * W + Math.sin(t * 0.2 + i * 2) * S * 0.12, W), r = S * (0.075 + 0.04 * ((i * 7) % 4) / 3), y = mod(WH * 0.9 - t * S * (0.018 + 0.006 * (i % 3)) - i * S * 0.37, WH * 1.1) - WH * 0.05; jelly(g, x, y, r, t, i * 1.7, hue); }
+  // 흰동가리
+  { const cxo = W * (0.5 + 0.28 * Math.sin(t * 0.05)), cyo = WH * 0.62; for (let i = 0; i < 13; i++) { const a = t * 0.42 + i * 0.36, px = cxo + Math.cos(a) * S * 0.42 + Math.sin(i * 3) * S * 0.04, py = cyo + Math.sin(a * 1.3) * S * 0.17 + Math.cos(i * 2) * S * 0.05, dir = -Math.sin(a) >= 0 ? 1 : -1; clown(g, px, py, S * (0.032 + 0.008 * ((i * 5) % 3) / 2), dir, t, i); } }
+  // 켈프(세로 줄무늬 질감)
+  g.lineCap = 'round';
+  for (let i = 0; i < Math.round(W / S * 26); i++) { const x = (i + 0.5) / Math.round(W / S * 26) * W + Math.sin(i * 12.9) * S * 0.01, hgt = S * (0.18 + 0.28 * fract(Math.sin(i * 4.1) * 99)), n = 9, sw = Math.sin(t * 0.8 + i) * S * 0.02;
+    g.strokeStyle = `rgb(${20 + (i % 3) * 8},${130 + (i % 5) * 14},${80 + (i % 4) * 10})`; g.lineWidth = Math.max(3, S * (0.008 + 0.006 * (i % 3)));
+    g.beginPath(); g.moveTo(x, WH); for (let k = 1; k <= n; k++) g.lineTo(x + Math.sin(k * 0.7 + t * 0.9 + i) * S * 0.018 * k / 4 + sw * k / n, WH - hgt * k / n); g.stroke(); }
+  gr = g.createLinearGradient(0, WH * 0.94, 0, WH); gr.addColorStop(0, 'rgba(2,10,16,0)'); gr.addColorStop(1, 'rgba(60,110,90,.8)'); g.fillStyle = gr; g.fillRect(0, WH * 0.94, W, WH * 0.06);
+  // 기포
+  g.strokeStyle = 'rgba(210,245,255,.75)'; g.lineWidth = Math.max(1.5, S * 0.003);
+  for (let i = 0; i < 46; i++) { const f = fract(Math.sin(i * 91.7) * 43758), x = f * W + Math.sin(t * (0.6 + f) + i) * S * 0.02, y = mod(WH * (1 - fract(f * 7.3)) - t * S * (0.05 + 0.06 * fract(f * 3.1)), WH + 30) - 15, r = S * (0.004 + 0.012 * fract(f * 5.7)); g.beginPath(); g.arc(x, y, r, 0, R2); g.stroke(); }
+  g.fillStyle = 'rgba(170,220,240,.55)';
+  for (let i = 0; i < 160; i++) { const f = fract(Math.sin(i * 12.3) * 9999), x = mod(f * W + t * S * 0.01, W), y = mod(fract(f * 31.7) * WH + t * S * (0.012 + 0.01 * f), WH); g.fillRect(x, y, S * 0.004, S * 0.004); }
+}
+
+/* ---------- 장면: 우주 ---------- */
+function sceneSpace(g, t) {
+  const S = H;
+  g.fillStyle = 'rgb(3,3,14)'; g.fillRect(0, 0, W, WH);
+  g.globalCompositeOperation = 'lighter';
+  const neb = [[0.18, 0.3, 0.55, [180, 40, 160], 0.34], [0.5, 0.55, 0.7, [30, 90, 200], 0.3], [0.82, 0.25, 0.6, [20, 170, 160], 0.26], [0.35, 0.8, 0.5, [120, 40, 200], 0.28], [0.7, 0.8, 0.45, [230, 80, 80], 0.2]];
+  neb.forEach((n, i) => { const x = n[0] * W + Math.sin(t * 0.04 + i) * S * 0.1, y = n[1] * WH + Math.cos(t * 0.03 + i * 2) * S * 0.08, r = n[2] * S * (1.1 + 0.08 * Math.sin(t * 0.1 + i)); const gr = g.createRadialGradient(x, y, 0, x, y, r); gr.addColorStop(0, `rgba(${n[3][0]},${n[3][1]},${n[3][2]},${n[4]})`); gr.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = gr; g.fillRect(x - r, y - r, r * 2, r * 2); });
+  g.globalCompositeOperation = 'source-over';
+  for (let i = 0; i < 320; i++) { const f = fract(Math.sin(i * 12.9898) * 43758.5453), x = f * W, y = fract(f * 97.3) * WH, tw = 0.5 + 0.5 * Math.sin(t * (0.8 + f * 2) + i), s = S * (0.002 + 0.004 * fract(f * 13.1)) * (0.6 + tw);
+    g.fillStyle = `rgba(255,255,255,${0.35 + 0.65 * tw})`; g.fillRect(x, y, s, s); if (f > 0.93) { g.fillRect(x - s * 3, y + s * 0.3, s * 7, s * 0.4); g.fillRect(x + s * 0.3, y - s * 3, s * 0.4, s * 7); } }
+  // 행성 + 고리
+  { const px = refM.x + refM.w * 0.62, py = refM.y + refM.h * 0.46, R = S * 0.3, tilt = -0.32;
+    g.save(); g.translate(px, py); g.rotate(tilt);
+    const ring = (back) => { g.save(); g.beginPath(); if (back) g.rect(-R * 3, -R * 3, R * 6, R * 3); else g.rect(-R * 3, 0, R * 6, R * 3); g.clip();
+      for (let k = 0; k < 6; k++) { const rr = R * (1.35 + k * 0.1); g.strokeStyle = `rgba(${200 + k * 8},${215 - k * 6},255,${0.55 - k * 0.05})`; g.lineWidth = R * 0.07; g.beginPath(); g.ellipse(0, 0, rr, rr * 0.22, 0, 0, R2); g.stroke(); } g.restore(); };
+    ring(true);
+    g.beginPath(); g.arc(0, 0, R, 0, R2); g.save(); g.clip();
+    const pg = g.createRadialGradient(-R * 0.4, -R * 0.4, R * 0.1, 0, 0, R * 1.05); pg.addColorStop(0, 'rgb(255,200,120)'); pg.addColorStop(0.45, 'rgb(240,130,40)'); pg.addColorStop(1, 'rgb(60,20,40)'); g.fillStyle = pg; g.fillRect(-R, -R, R * 2, R * 2);
+    for (let b = -6; b <= 6; b++) { g.fillStyle = `rgba(${b % 2 ? '255,230,180' : '120,50,20'},${0.16 + 0.06 * (b % 3)})`; g.fillRect(-R, b * R * 0.15 + Math.sin(t * 0.2 + b) * R * 0.02, R * 2, R * 0.09); }
+    g.restore(); ring(false); g.restore();
+    const mx = px + Math.cos(t * 0.22) * R * 2.0, my = py + Math.sin(t * 0.22) * R * 0.45 - R * 0.1, mg = g.createRadialGradient(mx - R * 0.06, my - R * 0.06, 1, mx, my, R * 0.16); mg.addColorStop(0, 'rgb(235,240,255)'); mg.addColorStop(1, 'rgb(70,90,140)'); g.fillStyle = mg; g.beginPath(); g.arc(mx, my, R * 0.16, 0, R2); g.fill(); }
+  // 소행성 띠
+  g.fillStyle = 'rgba(190,180,170,.9)';
+  for (let i = 0; i < 70; i++) { const a = t * (0.05 + 0.03 * (i % 4)) + i * 1.9, rr = H * (0.22 + 0.5 * fract(Math.sin(i * 7.7) * 99)), x = W * 0.25 + Math.cos(a) * rr * 1.7, y = WH * 0.75 + Math.sin(a) * rr * 0.25; g.beginPath(); g.ellipse(x, y, S * 0.006 * (1 + i % 3), S * 0.004 * (1 + i % 2), a, 0, R2); g.fill(); }
+  // 혜성
+  g.globalCompositeOperation = 'lighter';
+  for (let k = 0; k < 3; k++) { const per = 15 + k * 5, u = mod(t + k * 6, per) / per; if (u > 0.4) continue; const p = u / 0.4, x = lerp(-0.1 * W, 1.1 * W, mod(k * 0.37 + 0.2, 1) * 0.3 + p * 0.7), y = lerp(WH * (0.1 + k * 0.22), WH * (0.4 + k * 0.15), p), len = S * 0.45;
+    const gr = g.createLinearGradient(x, y, x - len, y - len * 0.3); gr.addColorStop(0, 'rgba(255,255,255,.95)'); gr.addColorStop(0.3, 'rgba(120,220,255,.5)'); gr.addColorStop(1, 'rgba(120,220,255,0)'); g.strokeStyle = gr; g.lineWidth = S * 0.012; g.lineCap = 'round'; g.beginPath(); g.moveTo(x, y); g.lineTo(x - len, y - len * 0.3); g.stroke();
+    g.fillStyle = 'rgba(255,255,255,.95)'; g.beginPath(); g.arc(x, y, S * 0.014, 0, R2); g.fill(); }
+  g.globalCompositeOperation = 'source-over';
+}
+const SCN = [sceneOcean, sceneSpace];
+const TINT = [[70, 255, 190], [60, 255, 110]];
+
+/* ---------- 글자 변환 ---------- */
+function toAscii(t, tint, nowS) {
+  const img = lo.getImageData(0, 0, cols, rows).data, n = cols * rows; count = 0;
+  for (let i = 0; i < n; i++) { const p = i * 4; Lm[i] = Math.pow((0.2126 * img[p] + 0.7152 * img[p + 1] + 0.0722 * img[p + 2]) / 255, 0.78); }
+  const tk = Math.floor(nowS * 3);
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+    const i = r * cols + c, l = Lm[i], p = i * 4;
+    const gx = (c < cols - 1 ? Lm[i + 1] : l) - (c > 0 ? Lm[i - 1] : l), gy = (r < rows - 1 ? Lm[i + cols] : l) - (r > 0 ? Lm[i - cols] : l), mag = Math.hypot(gx, gy);
+    let ch;
+    if (mag > 0.1 && l > 0.1) { const o = mod(Math.atan2(gy, gx) + Math.PI / 2, Math.PI); ch = o < 0.39 || o > 2.75 ? '-' : o < 1.18 ? '\\' : o < 1.96 ? '|' : '/'; if (l > 0.55 && ((c * 7 + r * 13 + tk) % 5) === 0) ch = BINS[8][(c + r) % 5]; }
+    else { const bin = Math.min(9, Math.floor(l * 10.2)), arr = BINS[bin]; ch = bin === 0 ? (l > 0.045 ? '.' : ' ') : arr[hash(c, r, bin > 6 ? tk : 0) % arr.length]; }
+    let R = img[p], G = img[p + 1], B = img[p + 2]; const mx = Math.max(R, G, B, 1), sat = (mx - Math.min(R, G, B)) / mx, k = 0.5 + 1.05 * l;
+    R *= k; G *= k; B *= k; const w = clamp(1 - sat * 2.0, 0, 1) * 0.55, tl = Math.min(1, l * 1.5 + 0.18);
+    R = lerp(R, tint[0] * tl, w); G = lerp(G, tint[1] * tl, w); B = lerp(B, tint[2] * tl, w);
+    CH[i] = ch; CR[i] = Math.min(255, R); CG[i] = Math.min(255, G); CB[i] = Math.min(255, B);
+  }
+}
+function applyRain(dt, nowS, density, tint) {
+  for (let c = 0; c < cols; c++) {
+    const q = rain[c]; if (q.wait > 0) { q.wait -= dt; continue; }
+    q.head += q.speed * dt; if (q.head - q.len > rows) { q.head = -Math.random() * 4; q.speed = 7 + Math.random() * 24; q.len = 8 + Math.random() * 22; q.wait = Math.random() * 14 * (1 - density) / Math.max(0.05, density) * 0.4; }
+    const h0 = Math.floor(q.head), tk = Math.floor(nowS * 8);
+    for (let d = 0; d < q.len; d++) { const r = h0 - d; if (r < 0 || r >= rows) continue; const i = r * cols + c, b = 1 - d / q.len, objL = Lm[i];
+      if (d > 0 && objL > 0.38 && b < objL * 1.2) continue;
+      CH[i] = RAINCH[hash(c, r, d === 0 ? tk * 3 : (tk >> 1)) % RAINCH.length];
+      if (d === 0) { CR[i] = 225; CG[i] = 255; CB[i] = 235; } else { const bb = b * b; CR[i] = tint[0] * 0.35 * bb; CG[i] = tint[1] * (0.25 + 0.75 * bb); CB[i] = tint[2] * 0.55 * bb; } }
+  }
+}
+function drawText(nowS, name, label, depthTxt) {
+  tx.clearRect(0, 0, W, WH); count = 0;
+  for (let r = 0; r < rows; r++) { const y = oy + r * cellH - 1; for (let c = 0; c < cols; c++) { const i = r * cols + c, ch = CH[i]; if (ch === ' ') continue; count++; { const sp = sprite(ch, CR[i], CG[i], CB[i]); tx.drawImage(atlas, sp[0], sp[1], aSW, aSH, ox + c * cellW - 1, y, aSW, aSH); } } }
+  // HUD
+  const fs = Math.max(12, Math.round(cellH * 1.05)); tx.font = `${fs}px ${FONT}`; tx.textBaseline = 'top'; tx.textAlign = 'left'; tx.fillStyle = 'rgba(150,255,200,.8)';
+  const x0 = refM.x + fs * 2, y0 = refM.y + fs * 1.6;
+  tx.fillText(`scene ${name}   ${label} ${depthTxt}   chars ${count}`, x0, y0);
+  tx.textAlign = 'right'; tx.fillText('@pine.lab', refM.x + refM.w - fs * 2, y0);
+  // 코드 패널(타이핑)
+  const pos = Math.floor(nowS * 38) % (CODE.length + 260), shown = CODE.slice(0, Math.min(pos, CODE.length)), lines = shown.split('\n').slice(-12);
+  tx.textAlign = 'left'; tx.fillStyle = 'rgba(120,255,170,.5)'; const cy = refM.y + refM.h - fs * 1.5 * (lines.length + 1.4);
+  lines.forEach((ln, k) => tx.fillText(ln + (k === lines.length - 1 && Math.floor(nowS * 2) % 2 ? '▌' : ''), x0, cy + k * fs * 1.5));
+}
+
+/* ---------- 프레임 ---------- */
+let t0 = performance.now(), last = t0, lastTick = 0;
+const SCN_NAME = ['OCEAN', 'SPACE'];
+function frame(now) {
+  requestAnimationFrame(frame);
+  const t = (now - t0) / 1000 + (parseFloat(Q.get('t')) || 0);
+  if (now - lastTick >= 30) {
+    const dt = Math.min(0.1, (now - lastTick) / 1000); lastTick = now;
+    const L = SCENE_LEN, k = Q.has('scene') ? parseInt(Q.get('scene')) : Math.floor(t / L), u = Q.has('scene') ? 0 : mod(t, L), a = mod(k, 2), b = 1 - a;
+    const blend = u > L - BLEND ? ease((u - (L - BLEND)) / BLEND) : 0;
+    lo.setTransform(cols / W, 0, 0, rows / WH, 0, 0); lo.globalAlpha = 1; lo.globalCompositeOperation = 'source-over'; SCN[a](lo, t);
+    if (blend > 0) { lo.globalAlpha = blend; SCN[b](lo, t); lo.globalAlpha = 1; }
+    const sceneNow = blend > 0.5 ? b : a, tint = TINT[sceneNow].map((v, i) => lerp(TINT[a][i], TINT[b][i], blend));
+    toAscii(t, tint, t);
+    const storm = Math.sin(Math.PI * blend) * 0.55;
+    applyRain(dt, t, 0.13 + storm, tint);
+    drawText(t, SCN_NAME[sceneNow], sceneNow === 0 ? 'depth' : 'orbit', sceneNow === 0 ? (300 + Math.floor(100 * Math.sin(t * 0.07) + t * 0.5) % 900) + 'm' : (408 + Math.floor(t * 3) % 90) + 'km');
+    cx.globalCompositeOperation = 'source-over'; cx.fillStyle = '#000'; cx.fillRect(0, 0, W, WH);
+    cx.globalAlpha = 0.18; cx.imageSmoothingEnabled = true; cx.drawImage(loC, 0, 0, W, WH); cx.globalAlpha = 1;
+    cx.drawImage(txt, 0, 0);
+    // 블룸
+    { const b1 = fx.b1, b2 = fx.b2, g1 = b1.getContext('2d'), g2 = b2.getContext('2d');
+      g1.clearRect(0, 0, b1.width, b1.height); g1.drawImage(cv, 0, 0, b1.width, b1.height);
+      g2.filter = 'blur(2px)'; g2.clearRect(0, 0, b2.width, b2.height); g2.drawImage(b1, 0, 0, b2.width, b2.height); g2.filter = 'none';
+      cx.save(); cx.imageSmoothingQuality = 'high'; cx.globalCompositeOperation = 'lighter'; cx.globalAlpha = 0.3; cx.drawImage(b1, 0, 0, W, WH); cx.globalAlpha = 0.5; cx.drawImage(b2, 0, 0, W, WH); cx.restore(); }
+    cx.fillStyle = fx.scan; cx.fillRect(0, 0, W, WH);
+    for (const m of MONS) cx.drawImage(fx.vig, m.x, m.y, m.w, m.h);
+  }
+  if (((now / 1000) | 0) !== updateClock.s) updateClock();
+}
+function updateClock() {
+  const d = new Date(); updateClock.s = (performance.now() / 1000) | 0;
+  clockEl.querySelector('.t').textContent = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  clockEl.querySelector('.d').textContent = d.toLocaleDateString('ko-KR', { month: 'long', day: 'numeric', weekday: 'long' });
+  if (Q.get('clock') === '0') clockEl.style.display = 'none';
+  const m = d.getMinutes(); clockEl.style.transform = `translate(${Math.sin(m * 0.7) * 1.5 * CU}px, ${Math.cos(m * 0.9) * 1.5 * CU}px)`;
+}
+updateClock.s = -1;
+let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(build, 400); });
+build(); requestAnimationFrame(frame);
+})();
+</script></body></html>

@@ -1,0 +1,899 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>ASCII City</title>
+<!-- ASCII City: ASCII Reef(MIT, github.com/a0s/ascii-reef)의 글자 합성 셰이더를 빌려 쓴 도시 야경 화면보호기.
+     장면 4개(원경 빌딩숲 / 달빛 바다와 배 / 횡단보도 / 터널)를 모니터마다 무작위로 배치한다.
+     ?scene=0..3 장면 고정, ?swap=초 교대 간격(기본 150), ?mons=x,y,w,h;... 모니터 배치. build_city.py 가 글꼴을 채운다. -->
+<style>
+@font-face { font-family: "JetBrains Mono"; font-weight: 500; src: url(data:font/woff2;base64,__FONT_B64__) format("woff2"); }
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+canvas { position: absolute; display: block; transition: opacity 1.2s; }
+</style>
+</head>
+<body>
+<script>
+'use strict';
+const FONT = '"JetBrains Mono", Consolas, monospace';
+const GLOW = 0.34, HALO_GAIN = 5;
+const { floor, round, sin, cos, exp, abs, min, max, sqrt, PI } = Math;
+
+// ---------- 합성 셰이더 (reef.js 와 같은 방식) ----------
+const VERTEX = `#version 300 es
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(p * 2.0 - 1.0, 0, 1);
+}`;
+const FRAGMENT = `#version 300 es
+precision highp float; precision highp int;
+uniform highp sampler2D cells, halo, backdrop, atlas;
+uniform vec2 canvas, origin;
+uniform ivec2 tile;
+uniform vec3 top, deep;
+uniform float glow;
+out vec4 color;
+void main() {
+    vec2 frag = vec2(gl_FragCoord.x, canvas.y - gl_FragCoord.y);
+    vec2 uv = frag / canvas, v = uv - vec2(0.5, 0.42);
+    vec3 col = mix(top, deep, smoothstep(0.0, 0.9, uv.y)) * (1.0 - 0.55 * dot(v, v));
+    vec2 px = frag - origin, cf = px / vec2(tile);
+    vec2 guv = cf / vec2(textureSize(cells, 0));
+    col += texture(backdrop, guv).rgb + glow * texture(halo, guv).rgb;
+    ivec2 ci = ivec2(floor(cf));
+    vec4 c = texelFetch(cells, ci, 0);
+    int i = int(c.a * 255.0 + 0.5);
+    if (i > 0) col = mix(col, c.rgb, texelFetch(atlas, ivec2(i % 16, i / 16) * tile + ivec2(px) - ci * tile, 0).a);
+    color = vec4(col, 1);
+}`;
+
+function shader(gl, type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+
+function atlas(cw, ch) {
+  const sheet = document.createElement('canvas');
+  sheet.width = 16 * cw; sheet.height = 6 * ch;
+  const c = sheet.getContext('2d');
+  c.font = `500 100px ${FONT}`;
+  const size = 100 * cw / c.measureText('0').width;
+  c.font = `500 ${size}px ${FONT}`;
+  const m = c.measureText('0');
+  const ascent = m.fontBoundingBoxAscent ?? size * 0.95, descent = m.fontBoundingBoxDescent ?? size * 0.25;
+  const baseline = round((ch + ascent - descent) / 2);
+  c.fillStyle = '#fff';
+  for (let i = 1; i < 95; i++) {
+    const x = (i % 16) * cw, y = floor(i / 16) * ch;
+    c.save(); c.beginPath(); c.rect(x, y, cw, ch); c.clip();
+    c.fillText(String.fromCharCode(32 + i), x, y + baseline);
+    c.restore();
+  }
+  return sheet;
+}
+
+function blur(a, t, C, R, r) {
+  const k = 1 / (2 * r + 1);
+  for (let y = 0; y < R; y++) for (let c = 0; c < 3; c++) {
+    const row = y * C;
+    let s = 0;
+    for (let x = -r; x <= r; x++) s += a[(row + min(max(x, 0), C - 1)) * 3 + c];
+    for (let x = 0; x < C; x++) {
+      t[(row + x) * 3 + c] = s * k;
+      s += a[(row + min(x + r + 1, C - 1)) * 3 + c] - a[(row + max(x - r, 0)) * 3 + c];
+    }
+  }
+  for (let x = 0; x < C; x++) for (let c = 0; c < 3; c++) {
+    let s = 0;
+    for (let y = -r; y <= r; y++) s += t[(min(max(y, 0), R - 1) * C + x) * 3 + c];
+    for (let y = 0; y < R; y++) {
+      a[(y * C + x) * 3 + c] = s * k;
+      s += t[(min(y + r + 1, R - 1) * C + x) * 3 + c] - t[(max(y - r, 0) * C + x) * 3 + c];
+    }
+  }
+}
+
+function rng(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const hash = (x, y) => { const s = sin(x * 127.1 + y * 311.7) * 43758.5453; return s - floor(s); };
+const sc = (c, f) => [c[0] * f, c[1] * f, c[2] * f];
+const pick = (r, a) => a[floor(r() * a.length)];
+
+// ---------- 글자 화면 한 장 ----------
+class Board {
+  constructor(canvas) {
+    this.canvas = canvas;
+    const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false });
+    if (!gl) throw new Error('WebGL2 없음');
+    this.gl = gl;
+    const p = gl.createProgram();
+    gl.attachShader(p, shader(gl, gl.VERTEX_SHADER, VERTEX));
+    gl.attachShader(p, shader(gl, gl.FRAGMENT_SHADER, FRAGMENT));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    gl.useProgram(p);
+    this.at = (n) => gl.getUniformLocation(p, n);
+    this.tex = ['cells', 'halo', 'backdrop', 'atlas'].map((name, i) => {
+      const smooth = name === 'halo' || name === 'backdrop' ? gl.LINEAR : gl.NEAREST;
+      const t = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, smooth);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, smooth);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.uniform1i(this.at(name), i);
+      return t;
+    });
+    gl.uniform1f(this.at('glow'), GLOW);
+    this.w = this.h = 0;
+  }
+
+  fit() {
+    const scale = min(window.devicePixelRatio || 1, 2);
+    const w = round(this.canvas.clientWidth * scale), h = round(this.canvas.clientHeight * scale);
+    if (w === this.w && h === this.h) return false;
+    if (w < 32 || h < 32) return false;
+    const { gl, canvas } = this;
+    this.w = canvas.width = w; this.h = canvas.height = h;
+    const ch = max(10, round(h / 58)), cw = max(6, round(ch * 0.58));
+    const C = this.C = floor(w / cw), R = this.R = floor(h / ch), N = C * R;
+    this.cells = new Uint8ClampedArray(N * 4);
+    this.halo = new Uint8ClampedArray(N * 4);
+    this.back = new Uint8ClampedArray(N * 4);
+    this.e = new Float32Array(N * 3); this.t3 = new Float32Array(N * 3);
+    this.bs = new Float32Array(N * 3); this.bd = new Float32Array(N * 3);
+    gl.viewport(0, 0, w, h);
+    gl.uniform2f(this.at('canvas'), w, h);
+    gl.uniform2f(this.at('origin'), floor((w - C * cw) / 2), floor((h - R * ch) / 2));
+    gl.uniform2i(this.at('tile'), cw, ch);
+    for (let i = 0; i < 3; i++) {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, C, R, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
+    gl.activeTexture(gl.TEXTURE0 + 3);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas(cw, ch));
+    return true;
+  }
+
+  sky(top, deep) { this.gl.uniform3fv(this.at('top'), top); this.gl.uniform3fv(this.at('deep'), deep); }
+
+  clear() { this.cells.fill(0); this.e.fill(0); this.bd.fill(0); }
+
+  cell(i, code, r, g, b, glow) {
+    const c = this.cells, j = i * 4;
+    c[j] = r; c[j + 1] = g; c[j + 2] = b; c[j + 3] = code;
+    if (glow > 0) { const e = this.e, k = i * 3; e[k] += r * glow; e[k + 1] += g * glow; e[k + 2] += b * glow; }
+  }
+
+  put(x, y, ch, col, glow = 0, f = 1) {
+    x = round(x); y = round(y);
+    if (x < 0 || y < 0 || x >= this.C || y >= this.R) return;
+    const code = ch.charCodeAt(0) - 32, i = y * this.C + x;
+    if (code <= 0 || code > 94) { this.cells[i * 4 + 3] = 0; return; }
+    this.cell(i, code, col[0] * f, col[1] * f, col[2] * f, glow);
+  }
+
+  text(x, y, s, col, glow = 0, f = 1) { for (let i = 0; i < s.length; i++) if (s[i] !== ' ') this.put(x + i, y, s[i], col, glow, f); }
+
+  // 배경빛 웅덩이(타원, 부드러운 끝)
+  pool(arr, cx, cy, rx, ry, col, k = 1) {
+    const { C, R } = this;
+    const x0 = max(0, floor(cx - rx)), x1 = min(C - 1, Math.ceil(cx + rx));
+    const y0 = max(0, floor(cy - ry)), y1 = min(R - 1, Math.ceil(cy + ry));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const dx = (x - cx) / rx, dy = (y - cy) / ry, d = 1 - (dx * dx + dy * dy);
+      if (d <= 0) continue;
+      const f = d * d * k, i = (y * C + x) * 3;
+      arr[i] += col[0] * f; arr[i + 1] += col[1] * f; arr[i + 2] += col[2] * f;
+    }
+  }
+
+  flush() {
+    const { gl, C, R, e, t3, bs, bd, halo, back } = this, N = C * R;
+    blur(e, t3, C, R, 1); blur(e, t3, C, R, 2);
+    for (let i = 0; i < N; i++) {
+      const k = i * 3, j = i * 4;
+      halo[j] = e[k] * HALO_GAIN; halo[j + 1] = e[k + 1] * HALO_GAIN; halo[j + 2] = e[k + 2] * HALO_GAIN;
+      back[j] = bs[k] + bd[k]; back[j + 1] = bs[k + 1] + bd[k + 1]; back[j + 2] = bs[k + 2] + bd[k + 2];
+    }
+    const layers = [this.cells, halo, back];
+    for (let i = 0; i < 3; i++) {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, C, R, gl.RGBA, gl.UNSIGNED_BYTE, layers[i]);
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+}
+
+// ---------- 움직이지 않는 배경 층 ----------
+class Layer {
+  constructor(C, R) {
+    this.C = C; this.R = R; const N = C * R;
+    this.code = new Uint8Array(N); this.rgb = new Uint8ClampedArray(N * 3);
+    this.gl = new Float32Array(N); this.occ = new Uint8Array(N);
+    this.windows = [];
+  }
+  put(x, y, ch, col, glow = 0) {
+    x = round(x); y = round(y);
+    if (x < 0 || y < 0 || x >= this.C || y >= this.R) return -1;
+    const i = y * this.C + x;
+    this.occ[i] = 1;
+    this.code[i] = ch === ' ' ? 0 : ch.charCodeAt(0) - 32;
+    this.rgb[i * 3] = col[0]; this.rgb[i * 3 + 1] = col[1]; this.rgb[i * 3 + 2] = col[2];
+    this.gl[i] = glow;
+    return i;
+  }
+  isOcc(x, y) { return x >= 0 && y >= 0 && x < this.C && y < this.R && this.occ[y * this.C + x] === 1; }
+  draw(b) {
+    const { code, rgb, gl } = this, N = this.C * this.R;
+    for (let i = 0; i < N; i++) if (code[i]) b.cell(i, code[i], rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2], gl[i]);
+  }
+  // 창문 하나 켜고 끄기
+  twinkle(r, n) {
+    const W = this.windows; if (!W.length) return;
+    for (let k = 0; k < n; k++) {
+      const w = W[floor(r() * W.length)];
+      w.lit = !w.lit;
+      const i = w.i;
+      if (w.lit) { this.code[i] = w.ch.charCodeAt(0) - 32; this.rgb.set(w.col, i * 3); this.gl[i] = w.glow; }
+      else { this.code[i] = 14; this.rgb.set(w.off, i * 3); this.gl[i] = 0; } // '.'
+    }
+  }
+}
+
+const WARM = [[255, 196, 110], [255, 214, 150], [200, 222, 255], [255, 238, 205], [255, 180, 90]];
+
+function building(L, r, x, w, top, bottom, o) {
+  const wc = pick(r, WARM);
+  const edge = sc([72, 80, 104], o.dim), unlit = sc([40, 44, 60], o.dim);
+  const pat = floor(r() * 3), wch = pat === 2 ? '=' : pick(r, [':', '#', 'o']);
+  for (let y = top; y < bottom; y++) for (let xx = x; xx < x + w; xx++) {
+    if (xx < 0 || xx >= L.C || y < 0) continue;
+    if (y === top) { L.put(xx, y, '_', edge); continue; }
+    if (xx === x || xx === x + w - 1) { L.put(xx, y, '|', edge); continue; }
+    const wx = xx - x - 1, wy = y - top - 1;
+    const isWin = wy % 2 === 0 && (pat === 0 ? wx % 2 === 0 : pat === 1 ? wx % 3 !== 2 : true) && xx < x + w - 1;
+    if (isWin && y < bottom - (o.ground || 0)) {
+      const lit = r() < o.litP, col = sc(wc, o.dim * (0.65 + 0.35 * r())), glow = 0.3 * o.dim;
+      const i = L.put(xx, y, lit ? wch : '.', lit ? col : unlit, lit ? glow : 0);
+      L.windows.push({ i, lit, ch: wch, col, off: unlit, glow });
+    } else L.put(xx, y, ' ', [0, 0, 0]);
+  }
+}
+
+function makeStars(b, r, n, ok) {
+  const s = [];
+  for (let k = 0; k < n * 4 && s.length < n; k++) {
+    const x = floor(r() * b.C), y = floor(r() * b.R);
+    if (ok(x, y)) s.push({ x, y, ph: r() * 7, sp: 0.5 + r() * 2, br: 0.3 + r() * 0.7, ch: r() < 0.8 ? '.' : (r() < 0.5 ? '+' : '*') });
+  }
+  return s;
+}
+function drawStars(b, stars, t) {
+  for (const s of stars) {
+    const f = s.br * (0.55 + 0.45 * sin(t * s.sp + s.ph));
+    b.put(s.x, s.y, s.ch, [200, 212, 255], s.ch === '.' ? 0 : 0.3, f);
+  }
+}
+
+// ======================================================================
+// 1. 멀리서 본 빌딩숲
+class Skyline {
+  init(b, r) {
+    const C = b.C, R = b.R; this.r = r;
+    const hy = this.hy = floor(R * 0.68), by = this.by = R - 4;
+    b.sky([0.008, 0.01, 0.03], [0.07, 0.045, 0.07]);
+    const L = this.L = new Layer(C, R);
+    this.beacons = [];
+    const layers = [
+      { h: [0.10, 0.26], w: [3, 7], dim: 0.42, lit: 0.32 },
+      { h: [0.14, 0.38], w: [5, 10], dim: 0.68, lit: 0.42 },
+      { h: [0.10, 0.50], w: [6, 13], dim: 1, lit: 0.5 },
+    ];
+    for (const ly of layers) {
+      let x = -floor(r() * 6);
+      while (x < C) {
+        const w = ly.w[0] + floor(r() * (ly.w[1] - ly.w[0] + 1));
+        let h = R * (ly.h[0] + r() * (ly.h[1] - ly.h[0]));
+        if (ly.dim === 1 && r() < 0.14) h *= 1.3;
+        h = floor(h);
+        const top = hy - h, edge = sc([72, 80, 104], ly.dim);
+        building(L, r, x, w, top, hy, { dim: ly.dim, litP: ly.lit });
+        const k = r(), cx = x + floor(w / 2);
+        if (k < 0.16 && w >= 5) {            // 뾰족 지붕
+          let a = x + 1, z = x + w - 2, y = top - 1;
+          while (a < z) { L.put(a, y, '/', edge); L.put(z, y, '\\', edge); for (let q = a + 1; q < z; q++) L.put(q, y, ' ', [0, 0, 0]); a++; z--; y--; }
+          L.put(cx, y, '|', edge); this.beacons.push({ x: cx, y: y - 1, ph: r() * 3 });
+        } else if (k < 0.42) {               // 안테나
+          const n = 2 + floor(r() * 4);
+          for (let q = 1; q <= n; q++) L.put(cx, top - q, '|', edge);
+          this.beacons.push({ x: cx, y: top - n - 1, ph: r() * 3 });
+        }
+        x += w + (r() < 0.35 ? 1 + floor(r() * 3) : 0);
+      }
+    }
+    // 지평선의 도시 불빛 안개, 강물 반사 안개
+    for (let y = 0; y < R; y++) {
+      const f = y < hy ? exp(-(hy - 1 - y) / (R * 0.1)) : exp(-(y - hy) / (R * 0.05)) * 0.5;
+      for (let x = 0; x < C; x++) {
+        const m = y < hy && L.occ[y * C + x] ? 0.18 : 1, i = (y * C + x) * 3;
+        b.bs[i] += 58 * f * m; b.bs[i + 1] += 32 * f * m; b.bs[i + 2] += 22 * f * m;
+      }
+    }
+    this.stars = makeStars(b, r, floor(C * hy * 0.006), (x, y) => y < hy - 4 && !L.occ[y * C + x]);
+    this.lanes = [[], []]; this.spawn = [0, 0.5];
+    this.plane = null;
+    this.t = 0;
+  }
+  update(dt) {
+    const r = this.r, C = this.L.C;
+    this.t += dt;
+    this.L.twinkle(r, r() < this.L.windows.length * dt * 0.004 ? 1 : 0);
+    for (let l = 0; l < 2; l++) {
+      const dir = l === 0 ? -1 : 1, lane = this.lanes[l];
+      this.spawn[l] -= dt;
+      if (this.spawn[l] <= 0) { lane.push({ x: dir < 0 ? C + 2 : -4, v: 9 + r() * 9 }); this.spawn[l] = 0.35 + r() * 1.6; }
+      for (const c of lane) c.x += dir * c.v * dt;
+      this.lanes[l] = lane.filter(c => c.x > -6 && c.x < C + 6);
+    }
+    if (!this.plane && r() < dt / 16) {
+      const d = r() < 0.5 ? -1 : 1;
+      this.plane = { x: d > 0 ? -4 : C + 4, y: 2 + floor(r() * this.hy * 0.3), v: d * (4 + r() * 3) };
+    }
+    if (this.plane) { this.plane.x += this.plane.v * dt; if (this.plane.x < -6 || this.plane.x > C + 6) this.plane = null; }
+  }
+  draw(b) {
+    const { C, R } = b, { hy, by, L, t } = this;
+    drawStars(b, this.stars, t);
+    L.draw(b);
+    for (const k of this.beacons) if ((t + k.ph) % 1.6 < 0.5) b.put(k.x, k.y, '*', [255, 60, 45], 1);
+    // 강물: 물결 + 불빛 반사
+    for (let y = hy; y < by; y++) {
+      const dy = y - hy, fade = 1 - dy / (by - hy) * 0.6;
+      const src = hy - 1 - floor(dy * 1.5);
+      for (let x = 0; x < C; x++) {
+        const wob = round(sin(y * 0.9 + t * 1.7) * 1.1 + sin(x * 0.05 + t * 0.8) * 0.6);
+        const sx = x + wob;
+        let done = false;
+        if (src >= 0 && sx >= 0 && sx < C) {
+          const i = src * C + sx;
+          if (L.gl[i] > 0 && hash(x, y + floor(t * 3)) < 0.75) {
+            b.put(x, y, (x + y + floor(t * 4)) % 3 ? '-' : '~', [L.rgb[i * 3], L.rgb[i * 3 + 1], L.rgb[i * 3 + 2]], 0.12, 0.5 * fade);
+            done = true;
+          }
+        }
+        if (!done) {
+          const n = sin(x * 0.21 + y * 1.7 + t * 0.9) + sin(x * 0.07 - t * 0.5 + y * 0.3);
+          if (n > 1.25) b.put(x, y, '-', [34, 48, 78], 0, fade);
+        }
+      }
+    }
+    // 다리와 차 불빛
+    const rail = [74, 76, 92];
+    for (let x = 0; x < C; x++) {
+      b.put(x, by, x % 8 === 0 ? '+' : '=', rail);
+      b.put(x, R - 1, '=', rail, 0, 0.8);
+    }
+    for (const c of this.lanes[0]) { b.put(c.x, by + 1, 'o', [255, 250, 225], 0.9); b.put(c.x + 1, by + 1, '=', [90, 92, 105]); b.put(c.x + 2, by + 1, '.', [255, 50, 40], 0.6); }
+    for (const c of this.lanes[1]) { b.put(c.x + 2, by + 2, 'o', [255, 250, 225], 0.9); b.put(c.x + 1, by + 2, '=', [90, 92, 105]); b.put(c.x, by + 2, '.', [255, 50, 40], 0.6); }
+    if (this.plane) {
+      const p = this.plane;
+      b.text(p.x, p.y, '-=-', [120, 125, 140]);
+      if (t % 1 < 0.15) b.put(p.x + 1, p.y - 1, '*', [255, 255, 255], 1);
+      b.put(p.v > 0 ? p.x - 1 : p.x + 3, p.y, '*', (t * 1.3) % 1 < 0.4 ? [255, 60, 50] : [60, 255, 120], 0.8);
+    }
+  }
+}
+
+// ======================================================================
+// 2. 달빛 바다와 불 밝힌 배
+const SHIPS = [
+  [' * ', '-o-'],
+  ['   *    ', ' __|__  ', '|o o o|_', '\\______/'],
+  ['       *          ', '   ____|_____     ', '  |o o o o o |__  ', ' _|o o o o o o o|_', ' \\_______________/'],
+];
+class Harbor {
+  init(b, r) {
+    const C = b.C, R = b.R; this.r = r;
+    const hy = this.hy = floor(R * (0.5 + r() * 0.06));
+    b.sky([0.008, 0.012, 0.035], [0.03, 0.05, 0.1]);
+    const mx = this.mx = C * (0.25 + r() * 0.5), my = this.my = R * (0.13 + r() * 0.1);
+    const ry = this.ry = max(2.5, R * 0.07), rx = this.rx = ry * 1.8;
+    const L = this.L = new Layer(C, R);
+    // 달
+    for (let y = floor(my - ry - 1); y <= my + ry + 1; y++) for (let x = floor(mx - rx - 1); x <= mx + rx + 1; x++) {
+      const nx = (x - mx) / rx, ny = (y - my) / ry, d = nx * nx + ny * ny;
+      if (d >= 1) continue;
+      const shade = sqrt(1 - d), n = hash(floor(x * 0.5), floor(y * 0.7));
+      const v = shade * (0.72 + 0.28 * (n > 0.6 ? 0.3 : 1));
+      const ch = v > 0.8 ? '@' : v > 0.62 ? '%' : v > 0.46 ? '#' : v > 0.3 ? '*' : '+';
+      L.put(x, y, ch, sc([242, 238, 214], 0.6 + 0.4 * v), 0.8);
+    }
+    b.pool(b.bs, mx, my, rx * 6, ry * 6, [26, 30, 44], 1);
+    b.pool(b.bs, mx, my, rx * 2.2, ry * 2.2, [40, 40, 44], 1);
+    for (let y = hy; y < R; y++) {
+      const dy = (y - hy) / (R - hy), gw = (rx * 0.7 + dy * rx * 2.6) * 1.6;
+      for (let x = max(0, floor(mx - gw)); x < min(C, mx + gw); x++) {
+        const f = 1 - abs(x - mx) / gw, i = (y * C + x) * 3;
+        b.bs[i] += 16 * f; b.bs[i + 1] += 18 * f; b.bs[i + 2] += 24 * f;
+      }
+    }
+    // 먼 해안과 마을 불빛, 등대
+    const left = r() < 0.5, len = floor(C * (0.18 + r() * 0.15));
+    this.coast = [];
+    for (let k = 0; k < len; k++) {
+      const x = left ? k : C - 1 - k;
+      const h = 1 + floor((1 - k / len) * 2.5 + hash(k, 3) * 0.8);
+      for (let q = 1; q <= h; q++) {
+        const y = hy - q;
+        if (q === h) L.put(x, y, '_', [40, 46, 60]);
+        else if (r() < 0.4) {
+          const i = L.put(x, y, r() < 0.7 ? '.' : ':', sc(pick(r, WARM), 0.7 + 0.3 * r()), 0.35);
+          L.windows.push({ i, lit: true, ch: '.', col: [L.rgb[i * 3], L.rgb[i * 3 + 1], L.rgb[i * 3 + 2]], off: [30, 34, 44], glow: 0.35 });
+        } else L.put(x, y, ' ', [0, 0, 0]);
+      }
+    }
+    const lx = left ? len : C - 1 - len;
+    for (let q = 1; q <= 3; q++) L.put(lx, hy - q, '|', [150, 150, 160]);
+    this.light = { x: lx, y: hy - 4 };
+    this.stars = makeStars(b, r, floor(C * hy * 0.005), (x, y) => {
+      const nx = (x - mx) / (rx * 2.2), ny = (y - my) / (ry * 2.2);
+      return y < hy - 4 && nx * nx + ny * ny > 1;
+    });
+    this.clouds = Array.from({ length: 3 + floor(r() * 2) }, () => ({
+      x: r() * C, y: 1 + floor(r() * hy * 0.65), len: 14 + r() * 34, v: (0.25 + r() * 0.7) * (r() < 0.5 ? -1 : 1), s: r() * 10,
+    }));
+    this.ships = [];
+    for (let k = 0; k < 3 + floor(r() * 3); k++) this.ships.push(this.newShip(r() * C));
+    this.t = 0;
+  }
+  newShip(x) {
+    const r = this.r, d = r();
+    const size = d < 0.25 ? 0 : d < 0.62 ? 1 : 2;
+    const dir = r() < 0.5 ? -1 : 1;
+    return { x: x ?? (dir > 0 ? -SHIPS[size][0].length - 2 : this.L.C + 2), d, size, v: dir * (0.25 + d * 1.4), y: this.hy + 1 + floor(d * (this.L.R - this.hy) * 0.5) };
+  }
+  update(dt) {
+    const r = this.r, C = this.L.C;
+    this.t += dt;
+    this.L.twinkle(r, r() < dt * 0.8 ? 1 : 0);
+    for (const c of this.clouds) { c.x += c.v * dt; if (c.x > C + 5) c.x = -c.len - 5; if (c.x < -c.len - 6) c.x = C + 4; }
+    this.ships = this.ships.map(s => {
+      s.x += s.v * dt;
+      const w = SHIPS[s.size][0].length;
+      return (s.x > C + 3 || s.x < -w - 3) ? this.newShip() : s;
+    });
+    this.ships.sort((a, b) => a.y - b.y);
+  }
+  draw(b) {
+    const { C, R } = b, { hy, mx, my, rx, ry, t } = this;
+    drawStars(b, this.stars, t);
+    this.L.draw(b);
+    if (t % 4 < 0.7) { b.put(this.light.x, this.light.y, '*', [255, 240, 200], 1.2); b.pool(b.bd, this.light.x, this.light.y, 10, 3, [60, 55, 40], 1); }
+    // 구름
+    for (const c of this.clouds) {
+      for (let i = 0; i < c.len; i++) {
+        const env = sin(PI * i / c.len), d = (0.5 + 0.5 * sin(i * 0.37 + c.s)) * env;
+        const x = c.x + i, dm = ((x - mx) / (rx * 4)) ** 2 + ((c.y - my) / (ry * 4)) ** 2;
+        const col = [50 + 120 * exp(-dm * 2), 55 + 115 * exp(-dm * 2), 74 + 96 * exp(-dm * 2)];
+        if (d > 0.3) b.put(x, c.y, d > 0.65 ? '~' : '-', col);
+        if (d > 0.62 && env > 0.6) b.put(x + 2, c.y + 1, '-', col, 0, 0.75);
+      }
+    }
+    // 바다
+    b.put(0, hy, ' ', [0, 0, 0]);
+    for (let y = hy; y < R; y++) {
+      const dy = (y - hy) / (R - hy), gw = rx * 0.6 + dy * rx * 2.4;
+      for (let x = 0; x < C; x++) {
+        const n = sin(x * 0.45 / (0.3 + dy * 1.2) + t * 0.9 + y * 2.1) * 0.5 + sin(x * 0.13 / (0.3 + dy) - t * 0.6 + y * 0.7) * 0.5;
+        const p = 1 - abs(x - mx) / gw;
+        if (p > 0) {
+          const s = sin(x * 1.7 + y * 3.1 + t * 3) * sin(x * 0.6 - t * 2.2 + y * 1.3);
+          if (s * (0.4 + p) > 0.22) { b.put(x, y, s > 0.6 ? '=' : n > 0 ? '~' : '-', [238, 232, 200], 0.45 * p, 0.45 + 0.55 * p); continue; }
+        }
+        if (n > 0.55) b.put(x, y, '~', [36, 62, 104], 0, 0.55 + 0.45 * dy);
+        else if (n > 0.3) b.put(x, y, '-', [28, 50, 86], 0, 0.5 + 0.5 * dy);
+      }
+    }
+    // 배와 반사
+    for (const s of this.ships) {
+      const sp = SHIPS[s.size], top = s.y - sp.length + 1, f = 0.55 + s.d * 0.45;
+      for (let q = 0; q < sp.length; q++) for (let i = 0; i < sp[q].length; i++) {
+        const ch = sp[q][i], x = s.x + i, y = top + q;
+        if (ch === ' ') continue;
+        if (ch === '*') b.put(x, y, '*', [255, 255, 240], 1);
+        else if (ch === 'o') {
+          b.put(x, y, 'o', [255, 204, 120], 0.6, f);
+          for (let k = 1; k <= 2 + s.size * 2; k++) {
+            const yy = s.y + k, xx = x + round(sin(t * 2 + k * 1.3 + i) * 0.6);
+            if (hash(xx, yy + floor(t * 5)) < 0.8) b.put(xx, yy, k % 2 ? '|' : ':', [255, 190, 100], 0.1, (0.5 - 0.07 * k) * f);
+          }
+        } else b.put(x, y, ch, [62, 68, 86], 0, f);
+      }
+      if (s.size > 0) { b.put(s.v > 0 ? s.x + sp[0].length - 1 : s.x, s.y - 1, '.', s.v > 0 ? [60, 255, 120] : [255, 60, 50], 0.7); }
+    }
+  }
+}
+
+// ======================================================================
+// 3. 밤의 횡단보도
+const SIGNS = ['CAFE', 'BAR', 'OPEN', '24H', 'NOODLE', 'HOTEL', 'PIZZA', 'BOOKS', 'RAMEN', 'PUB', 'MART', 'SUSHI', 'BAKERY', 'KARAOKE'];
+const NEON = [[255, 70, 140], [80, 220, 255], [255, 200, 80], [140, 255, 120], [200, 120, 255], [255, 110, 60]];
+const COATS = [[190, 60, 60], [60, 96, 180], [210, 176, 90], [90, 150, 96], [160, 160, 172], [130, 86, 160], [220, 126, 60], [80, 80, 92], [230, 230, 235]];
+const PAINT = [[200, 40, 40], [40, 80, 170], [200, 200, 210], [60, 60, 70], [220, 170, 40], [40, 130, 90], [150, 150, 160]];
+const CAR = ['   _____    ', ' _/__|__\\__ ', '|_(o)__(o)_|'];
+class Crossing {
+  init(b, r) {
+    const C = b.C, R = b.R; this.r = r;
+    b.sky([0.008, 0.008, 0.028], [0.02, 0.02, 0.035]);
+    const ys = this.ys = floor(R * 0.5), yR = this.yR = floor(R * 0.58), yR2 = this.yR2 = floor(R * 0.86);
+    const ym = this.ym = floor((yR + yR2) / 2);
+    const cx0 = this.cx0 = floor(C * (0.36 + r() * 0.1)), cx1 = this.cx1 = cx0 + max(14, floor(C * 0.2));
+    const L = this.L = new Layer(C, R);
+    this.signs = [];
+    let x = -floor(r() * 4);
+    while (x < C) {
+      const w = 9 + floor(r() * 13), top = floor(R * (0.03 + r() * 0.22));
+      building(L, r, x, w, top, ys, { dim: 0.85, litP: 0.38, ground: 5 });
+      const gs = ys - 5, open = r() < 0.75;
+      const words = SIGNS.filter(s => s.length <= w - 3);
+      if (open && words.length) {
+        const word = pick(r, words), col = pick(r, NEON), sx = x + floor((w - word.length) / 2);
+        for (let i = 0; i < word.length; i++) L.put(sx + i, gs, word[i], col, 0.9);
+        this.signs.push({ x: sx, y: gs, word, col, flick: r() < 0.25 });
+        b.pool(b.bs, x + w / 2, gs + 3, w * 0.55, 2.6, [78, 56, 30], 1);
+        for (let q = gs + 1; q < ys; q++) for (let xx = x + 1; xx < x + w - 1; xx++) L.put(xx, q, ' ', [0, 0, 0]);
+        const dx = x + 2 + floor(r() * max(1, w - 6));
+        L.put(dx, ys - 2, '[', [120, 100, 70]); L.put(dx + 1, ys - 2, ']', [120, 100, 70]);
+      } else {
+        for (let q = gs + 1; q < ys; q++) for (let xx = x + 1; xx < x + w - 1; xx++) L.put(xx, q, '=', [52, 54, 62]);
+      }
+      x += w;
+    }
+    for (let y = ys; y < yR - 1; y++) for (let xx = 0; xx < C; xx++) if ((xx + y * 2) % 5 === 0) L.put(xx, y, '.', [52, 52, 60]);
+    for (let xx = 0; xx < C; xx++) { L.put(xx, yR - 1, '_', [104, 104, 112]); L.put(xx, yR2, '-', [104, 104, 112]); }
+    for (let y = yR2 + 1; y < R; y++) for (let xx = 0; xx < C; xx++) if (xx % 4 === 0 && y % 2 === 0) L.put(xx, y, '.', [46, 46, 54]);
+    for (let xx = 0; xx < C; xx++) if ((xx < cx0 - 4 || xx > cx1 + 3) && xx % 6 < 3) L.put(xx, ym, '-', [170, 150, 70]);
+    for (let y = yR; y < ym; y++) L.put(cx1 + 2, y, '|', [150, 150, 156]);
+    for (let y = ym + 1; y < yR2; y++) L.put(cx0 - 3, y, '|', [150, 150, 156]);
+    for (let y = yR; y < yR2; y++) if ((y - yR) % 2 === 1) for (let xx = cx0; xx < cx1; xx++) L.put(xx, y, '=', [178, 178, 184]);
+    // 가로등
+    this.lamps = [];
+    for (let k = 0; k < 3; k++) {
+      const lx = floor(C * (0.1 + k * 0.32 + r() * 0.12)), lt = ys - 7;
+      if (lx > cx0 - 4 && lx < cx1 + 4) continue;
+      for (let y = lt + 1; y < yR - 1; y++) L.put(lx, y, '|', [84, 84, 96]);
+      L.put(lx - 1, lt, '-', [110, 110, 120]); L.put(lx + 1, lt, '-', [110, 110, 120]);
+      L.put(lx, lt, 'o', [255, 210, 145], 1);
+      b.pool(b.bs, lx, yR + 1, 18, 5, [120, 86, 46], 1);
+      b.pool(b.bs, lx, lt + 2, 7, 4, [70, 52, 30], 1);
+    }
+    b.pool(b.bs, (cx0 + cx1) / 2, (yR + yR2) / 2, (cx1 - cx0) * 0.9, (yR2 - yR) * 0.7, [26, 26, 30], 1);
+    // 보행 신호등 (건너편 양쪽)
+    this.sig = [cx0 - 2, cx1 + 1];
+    for (const sx of this.sig) for (let y = yR - 4; y < yR - 1; y++) L.put(sx, y, '|', [84, 84, 96]);
+    this.off = q.has('phase') ? Number(q.get('phase')) + 2 : r() * 32;
+    this.peds = []; this.pSpawn = 0;
+    this.cars = [[], []]; this.cSpawn = [0, 1];
+    this.t = 0;
+  }
+  phase() { const p = (this.t + this.off) % 32; return { walk: p < 14, flash: p >= 14 && p < 18, go: p >= 19 }; }
+  update(dt) {
+    const r = this.r, C = this.L.C, { cx0, cx1, yR, yR2 } = this;
+    this.t += dt;
+    const ph = this.phase();
+    this.L.twinkle(r, r() < this.L.windows.length * dt * 0.003 ? 1 : 0);
+    // 사람
+    const farY = yR - 2, nearY = min(this.L.R - 1, yR2 + 3);
+    this.pSpawn -= dt;
+    if (this.pSpawn <= 0 && this.peds.length < 26) {
+      const side = r() < 0.5 ? 0 : 1, dir = r() < 0.5 ? -1 : 1;
+      this.peds.push({
+        x: dir > 0 ? -3 : C + 1, y: side ? nearY : farY, side, vx: dir * (3 + r() * 3), state: 'walk',
+        cross: r() < 0.65, tx: cx0 + 1 + floor(r() * (cx1 - cx0 - 4)), col: pick(r, COATS), dist: r() * 2, delay: r() * 1.6, vy: 0,
+      });
+      this.pSpawn = 0.6 + r() * 1.6;
+    }
+    for (const p of this.peds) {
+      if (p.state === 'walk') {
+        const nx = p.x + p.vx * dt;
+        if (p.cross && (p.x - p.tx) * (nx - p.tx) <= 0) { p.x = p.tx; p.state = 'wait'; p.wait = p.delay; }
+        else { p.x = nx; p.dist += abs(p.vx * dt); }
+      } else if (p.state === 'wait') {
+        if (ph.walk) { p.wait -= dt; if (p.wait <= 0) { p.state = 'cross'; const to = p.side ? farY : nearY; p.to = to; p.vy = (to - p.y) / (5 + r() * 3); } }
+      } else if (p.state === 'cross') {
+        p.y += p.vy * dt; p.dist += abs(p.vy * dt) * 1.6;
+        if ((p.vy > 0 && p.y >= p.to) || (p.vy < 0 && p.y <= p.to)) {
+          p.y = p.to; p.side = 1 - p.side; p.state = 'walk'; p.cross = false; p.vx = (r() < 0.5 ? -1 : 1) * (3 + r() * 3);
+        }
+      }
+    }
+    this.peds = this.peds.filter(p => p.x > -5 && p.x < C + 3);
+    // 차
+    for (let l = 0; l < 2; l++) {
+      const dir = l === 0 ? -1 : 1, lane = this.cars[l], len = CAR[0].length;
+      this.cSpawn[l] -= dt;
+      const last = lane[lane.length - 1];
+      const room = !last || (dir < 0 ? last.x < C - len - 4 : last.x > len + 4);
+      if (this.cSpawn[l] <= 0 && room) {
+        const vmax = 14 + r() * 10;
+        lane.push({ x: dir < 0 ? C + 1 : -len - 1, v: vmax, vmax, col: pick(r, PAINT) });
+        this.cSpawn[l] = 1.2 + r() * 3.5;
+      }
+      for (let k = 0; k < lane.length; k++) {
+        const c = lane[k], ahead = lane[k - 1];
+        c.v = min(c.vmax, c.v + 12 * dt);
+        if (dir < 0) {
+          let limit = -1e9;
+          const sx = cx1 + 3;
+          if (!ph.go && c.x >= sx) limit = sx;
+          if (ahead) limit = max(limit, ahead.x + len + 2);
+          let nx = c.x - c.v * dt;
+          if (nx < limit) { nx = c.x >= limit ? limit : c.x; c.v = 0; }
+          c.x = nx;
+        } else {
+          let limit = 1e9;
+          const sx = cx0 - 4 - len;
+          if (!ph.go && c.x <= sx) limit = sx;
+          if (ahead) limit = min(limit, ahead.x - len - 2);
+          let nx = c.x + c.v * dt;
+          if (nx > limit) { nx = limit; if (nx < c.x) nx = c.x; c.v = 0; }
+          c.x = nx;
+        }
+      }
+      this.cars[l] = lane.filter(c => c.x > -len - 3 && c.x < C + 3);
+    }
+  }
+  drawPed(b, p) {
+    const x = round(p.x), y = round(p.y), moving = p.state === 'walk' || p.state === 'cross';
+    const fr = floor(p.dist * 1.2) % 2;
+    b.put(x + 1, y - 2, 'o', [214, 182, 150]);
+    b.text(x, y - 1, moving ? '/|\\' : ' | ', p.col, 0, 0.9);
+    if (!moving) { b.put(x, y - 1, '(', p.col, 0, 0.9); b.put(x + 2, y - 1, ')', p.col, 0, 0.9); }
+    b.text(x, y, moving ? (fr ? '/ \\' : ' | ') : '/ \\', [92, 92, 110]);
+  }
+  drawCar(b, c, l) {
+    const y0 = l === 0 ? floor((this.yR + this.ym) / 2) - 1 : floor((this.ym + this.yR2) / 2) - 1, len = CAR[0].length, x = round(c.x);
+    for (let q = 0; q < 3; q++) for (let i = 0; i < len; i++) {
+      const ch = CAR[q][i]; if (ch === ' ') continue;
+      const wheel = q === 2 && (ch === 'o' || ch === '(' || ch === ')');
+      b.put(x + i, y0 + q, ch, wheel ? [58, 58, 64] : q === 1 && ch === '|' ? [120, 150, 190] : c.col, 0, wheel ? 1 : 0.8);
+    }
+    const hx = l === 0 ? x - 1 : x + len, tx = l === 0 ? x + len : x - 1;
+    b.put(hx, y0 + 1, '=', [255, 250, 226], 1);
+    b.put(tx, y0 + 1, ':', [255, 46, 36], 0.7);
+    b.pool(b.bd, hx + (l === 0 ? -9 : 9), y0 + 2, 10, 1.8, [110, 108, 90], 1);
+  }
+  draw(b) {
+    const { yR } = this, t = this.t, ph = this.phase();
+    this.L.draw(b);
+    for (const s of this.signs) {
+      if (s.flick && hash(floor(t * 8), s.x) < 0.12) for (let i = 0; i < s.word.length; i++) b.put(s.x + i, s.y, s.word[i], [50, 40, 50]);
+    }
+    const g = ph.walk || (ph.flash && (t % 0.5) < 0.25);
+    for (const sx of this.sig) {
+      b.put(sx, yR - 6, '#', g ? [20, 40, 30] : [255, 50, 40], g ? 0 : 1);
+      b.put(sx, yR - 5, '#', g ? [60, 255, 140] : [20, 40, 30], g ? 1 : 0);
+    }
+    for (const p of this.peds) if (p.state !== 'cross' && p.side === 0) this.drawPed(b, p);
+    for (const c of this.cars[0]) this.drawCar(b, c, 0);
+    for (const c of this.cars[1]) this.drawCar(b, c, 1);
+    for (const p of this.peds) if (p.state === 'cross') this.drawPed(b, p);
+    for (const p of this.peds) if (p.state !== 'cross' && p.side === 1) this.drawPed(b, p);
+  }
+}
+
+// ======================================================================
+// 4. 터널을 드나드는 차들
+const FRONT = [
+  [' ___ ', '(o_o)'],
+  ['  ____  ', ' /____\\ ', '(O)__(O)'],
+  ['   ______   ', '  /______\\  ', ' |  ____  | ', '(O)______(O)'],
+];
+const REAR = [
+  [' ___ ', '[R_R]'],
+  ['  ____  ', ' /____\\ ', '[R]__[R]'],
+  ['   ______   ', '  /______\\  ', ' |  ____  | ', '[R]______[R]'],
+];
+class Tunnel {
+  init(b, r) {
+    const C = b.C, R = b.R; this.r = r;
+    b.sky([0.008, 0.012, 0.035], [0.03, 0.03, 0.055]);
+    const y0 = this.y0 = floor(R * 0.48), vx = this.vx = floor(C * (0.4 + r() * 0.2));
+    const mw = this.mw = max(8, floor(C * 0.1)), mh = this.mh = max(5, floor(R * 0.17));
+    const vpY = this.vpY = y0 - mh * 0.45;
+    this.Z0 = 10;
+    const L = this.L = new Layer(C, R);
+    const pw = floor(mw * 0.35) + 2, ph = 2, py = y0 - mh - ph;
+    const inMouth = (x, y) => {
+      if (y < y0 - mh || y >= y0) return false;
+      const ins = y === y0 - mh ? 3 : y === y0 - mh + 1 ? 1 : 0;
+      return abs(x - vx) <= mw - ins;
+    };
+    const inPortal = (x, y) => y >= py && y < y0 && abs(x - vx) <= mw + pw;
+    // 산
+    const p1 = r() * 7, p2 = r() * 7;
+    const hillY = (x) => max(2, floor(py - 3 - R * 0.13 * exp(-(((x - vx) / (C * 0.35)) ** 2)) - 2 * sin(x * 0.09 + p1) - 1.4 * sin(x * 0.23 + p2)));
+    this.hillY = hillY;
+    for (let x = 0; x < C; x++) {
+      const top = hillY(x), l = hillY(x - 1), rr = hillY(x + 1);
+      for (let y = top; y < y0; y++) {
+        if (inPortal(x, y)) continue;
+        if (y === top) L.put(x, y, l > top && rr > top ? '^' : l > top ? '/' : rr > top ? '\\' : '_', [44, 66, 50]);
+        else {
+          const h = hash(x, y);
+          L.put(x, y, h < 0.3 ? '^' : h < 0.42 ? 'A' : h < 0.5 ? '*' : h < 0.6 ? '"' : ' ', sc([24, 44, 32], 1 - 0.3 * (y - top) / (y0 - top)));
+        }
+      }
+    }
+    // 입구 벽
+    for (let y = py; y < y0; y++) for (let x = vx - mw - pw; x <= vx + mw + pw; x++) {
+      if (inMouth(x, y)) continue;
+      L.put(x, y, y === py ? '_' : (x + y) % 3 ? '#' : '=', [66, 66, 72]);
+    }
+    for (const ox of [-0.6, 0, 0.6]) L.put(vx + ox * mw, py + 1, 'o', [255, 172, 72], 0.9);
+    // 터널 안
+    b.pool(b.bs, vx, vpY, mw * 1.05, mh * 0.95, [130, 76, 26], 1);
+    b.pool(b.bs, vx, y0 + 1, mw * 1.3, 3, [90, 56, 22], 1);
+    const iw = mw * 0.16, ih = mh * 0.16;
+    for (let k = 0; k < 7; k++) {
+      const f = k / 7;
+      for (const s of [-1, 1]) {
+        L.put(vx + s * (mw * 0.55 * (1 - f) + iw * f), (y0 - mh + 1) + ((vpY - ih) - (y0 - mh + 1)) * f, '-', sc([255, 178, 84], 1 - 0.6 * f), 0.5);
+      }
+    }
+    for (let y = y0 - 1; y > vpY + ih; y--) {
+      const f = (y0 - 1 - y) / (y0 - 1 - (vpY + ih));
+      L.put(vx - (mw * 0.95 * (1 - f) + iw * f), y, '/', [130, 96, 54]);
+      L.put(vx + (mw * 0.95 * (1 - f) + iw * f), y, '\\', [130, 96, 54]);
+    }
+    // 길
+    const span = R - 1 - y0;
+    this.hw = (s) => mw * 0.95 + s * C * 0.62;
+    for (let y = y0; y < R; y++) {
+      const s = (y - y0) / span, s2 = (y + 1 - y0) / span, hw = this.hw(s), hw2 = this.hw(s2);
+      for (let x = 0; x < C; x++) if (abs(x - vx) > hw + 1 && hash(x, y) < 0.18) L.put(x, y, hash(y, x) < 0.5 ? '"' : ',', [26, 40, 30]);
+      for (const side of [-1, 1]) {
+        const a = vx + side * hw, z = vx + side * hw2;
+        L.put(a, y, side < 0 ? '/' : '\\', [140, 140, 150]);
+        for (let q = round(min(a, z)) + 1; q < round(max(a, z)); q++) L.put(q, y, '_', [140, 140, 150]);
+        if (y % 3 === 0) L.put(a + side * 2, y, '|', [90, 90, 100]);
+        const d = vx + side * hw * 0.5, zz = 1 / (s + 0.08);
+        if (floor(zz * 1.3) % 2 === 0) L.put(d, y, ':', [180, 180, 186]);
+      }
+      L.put(vx, y, '|', [214, 178, 60]);
+      if (s > 0.35) L.put(vx + 1, y, '|', [214, 178, 60]);
+    }
+    // 가로등
+    for (const z of [2.2, 3.6, 6]) {
+      const s = this.proj(z), y = round(y0 + s * span), hw = this.hw(s), h = round(2 + s * R * 0.32);
+      for (const side of [-1, 1]) {
+        const x = round(vx + side * (hw + 3));
+        for (let q = 1; q < h; q++) L.put(x, y - q, '|', [84, 84, 96]);
+        L.put(x - side, y - h, '=', [110, 110, 120]);
+        L.put(x - side * 2, y - h, 'o', [255, 186, 96], 1);
+        b.pool(b.bs, x - side * (4 + s * 10), y, 4 + s * 18, 1.2 + s * 4, [130, 82, 34], 1);
+      }
+    }
+    b.pool(b.bs, vx, hillY(vx) - 4, C * 0.4, R * 0.18, [16, 12, 24], 1);
+    this.stars = makeStars(b, r, floor(C * y0 * 0.006), (x, y) => y < hillY(x) - 2);
+    this.lanes = [-0.75, -0.25, 0.25, 0.75];
+    this.cars = []; this.spawn = this.lanes.map(() => r() * 3);
+    this.t = 0;
+  }
+  proj(z) { return (1 / z - 1 / this.Z0) / (1 - 1 / this.Z0); }
+  update(dt) {
+    const r = this.r, Z0 = this.Z0;
+    this.t += dt;
+    this.lanes.forEach((u, k) => {
+      this.spawn[k] -= dt;
+      if (this.spawn[k] > 0) return;
+      const out = u < 0, mine = this.cars.filter(c => c.u === u);
+      const ok = out ? mine.every(c => c.z < Z0 * 1.7 - 2.2) : mine.every(c => c.z > 0.82 + 0.5);
+      if (ok) this.cars.push({ u, out, z: out ? Z0 * 1.7 : 0.82, v: 1.1 + r() * 0.9, col: pick(r, PAINT) });
+      this.spawn[k] = 1.4 + r() * 4;
+    });
+    for (const c of this.cars) c.z += (c.out ? -1 : 1) * c.v * dt * (c.out ? 1 : 0.8);
+    this.cars = this.cars.filter(c => c.out ? c.z > 0.8 : c.z < Z0 * 1.7);
+    this.cars.sort((a, b) => b.z - a.z);
+  }
+  draw(b) {
+    const { C, R } = b, { y0, vx, mw, vpY, Z0, t } = this, span = R - 1 - y0;
+    drawStars(b, this.stars, t);
+    this.L.draw(b);
+    for (const c of this.cars) {
+      if (c.z > Z0) {
+        const f = min(1, (c.z - Z0) / (Z0 * 0.7));
+        const y = (y0 - 1) - f * ((y0 - 1) - vpY), x = vx + c.u * mw * 0.9 * (1 - f * 0.8);
+        b.put(x, y, f < 0.4 ? 'o' : '.', c.out ? [255, 245, 220] : [255, 50, 40], 0.7 * (1 - f * 0.6), 1 - f * 0.5);
+        continue;
+      }
+      const s = this.proj(c.z), y = round(y0 + s * span), cx = vx + c.u * this.hw(s);
+      const lit = c.out ? [255, 250, 228] : [255, 46, 36];
+      if (s < 0.08) {
+        b.put(cx - 1, y, c.out ? 'o' : '.', lit, 0.9); b.put(cx + 1, y, c.out ? 'o' : '.', lit, 0.9);
+      } else {
+        const size = s < 0.3 ? 0 : s < 0.62 ? 1 : 2, sp = (c.out ? FRONT : REAR)[size];
+        const x0 = round(cx - sp[0].length / 2), top = y - sp.length + 1;
+        for (let q = 0; q < sp.length; q++) for (let i = 0; i < sp[q].length; i++) {
+          const ch = sp[q][i]; if (ch === ' ') continue;
+          if (ch === 'o' || ch === 'O') b.put(x0 + i, top + q, ch, lit, 1);
+          else if (ch === 'R') b.put(x0 + i, top + q, 'o', lit, 0.9);
+          else b.put(x0 + i, top + q, ch, c.col, 0, 0.55 + 0.4 * s);
+        }
+      }
+      if (c.out) b.pool(b.bd, cx, y + 1 + s * 5, 2 + s * 16, 1 + s * 3.5, [120, 120, 104], 0.5 + s);
+      else b.pool(b.bd, cx, y, 1.5 + s * 6, 0.8 + s * 1.5, [90, 16, 10], 0.6);
+    }
+  }
+}
+
+// ======================================================================
+const SCENES = [Skyline, Harbor, Crossing, Tunnel];
+const q = new URLSearchParams(location.search);
+const SWAP = Number(q.get('swap') || 150) * 1000;
+const FIXED = q.has('scene') ? Number(q.get('scene')) : -1;
+
+function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+
+(async () => {
+  await document.fonts.load('500 20px "JetBrains Mono"');
+  const rects = (q.get('mons') || '').split(';').filter(Boolean).map(s => s.split(',').map(Number));
+  if (!rects.length) rects.push(null);
+  const boards = rects.map(rc => {
+    const c = document.createElement('canvas');
+    if (rc) Object.assign(c.style, { left: rc[0] + 'px', top: rc[1] + 'px', width: rc[2] + 'px', height: rc[3] + 'px' });
+    else Object.assign(c.style, { left: 0, top: 0, width: '100%', height: '100%' });
+    document.body.appendChild(c);
+    const b = new Board(c); b.kind = -1; b.scene = null;
+    return b;
+  });
+  // 장면 배치: 모니터마다 다른 장면이 무작위로, 바꿀 때는 이전과 다른 장면으로
+  function deal() {
+    let order;
+    for (let tries = 0; tries < 50; tries++) {
+      order = boards.map((_, i) => i % 4);
+      shuffle(order);
+      if (boards.length === 1) order = [floor(Math.random() * 4)];
+      if (boards.every((b, i) => b.kind !== order[i])) break;
+    }
+    boards.forEach((b, i) => { b.kind = FIXED >= 0 ? FIXED : order[i]; b.scene = null; });
+  }
+  deal();
+  if (FIXED < 0) setInterval(() => {
+    boards.forEach(b => b.canvas.style.opacity = 0);
+    setTimeout(() => { deal(); boards.forEach(b => b.canvas.style.opacity = 1); }, 1300);
+  }, SWAP);
+
+  let last = 0;
+  function tick(now) {
+    requestAnimationFrame(tick);
+    if (last && now - last < 1000 / 30 - 4) return;
+    const dt = last ? min(0.1, (now - last) / 1000) : 1 / 30;
+    last = now;
+    for (const b of boards) {
+      try {
+        if (b.fit() || !b.scene) {
+          b.bs && b.bs.fill(0);
+          const s = new SCENES[b.kind]();
+          s.init(b, rng((Math.random() * 2 ** 31) | 0));
+          for (let k = 0; k < 600; k++) s.update(1 / 20);   // 미리 30초 돌려 사람·차·배를 채운다
+          b.scene = s;
+        }
+        b.scene.update(dt);
+        b.clear(); b.scene.draw(b); b.flush();
+      } catch (e) { console.error(e); }
+    }
+  }
+  requestAnimationFrame(tick);
+})().catch(e => { document.body.style.color = '#888'; document.body.textContent = 'ASCII City 오류: ' + e; });
+</script>
+</body>
+</html>

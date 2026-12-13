@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><title>Code Multi</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;opacity:0;transition:opacity 2s}
+</style></head><body>
+<canvas id="c"></canvas>
+<script>
+/* CODE MULTI: 모니터마다 다른 장면 (1 우주 · 2 바다속 · 3 도시 야경 · 4 코딩 화면). 장면 원본은 code-ocean/earth 에서 가져옴. */
+(() => {
+const Q = new URLSearchParams(location.search);
+const cv = document.getElementById('c'), cx = cv.getContext('2d', { alpha: false, desynchronized: true });
+const R2 = Math.PI * 2, clamp = (x, a, b) => Math.max(a, Math.min(b, x)), lerp = (a, b, t) => a + (b - a) * t;
+const mod = (a, n) => ((a % n) + n) % n, fract = x => x - Math.floor(x), ease = t => t * t * (3 - 2 * t);
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, Math.ceil(w)); c.height = Math.max(1, Math.ceil(h)); return c; };
+const hash = (a, b, c) => (((a * 73856093) ^ (b * 19349663) ^ (c * 83492791)) >>> 0);
+
+// 지금 그리는 모니터(pane)의 값들. bind()가 pane 에서 꺼내 채운다.
+let W, WH, H, refM, cols, rows, cellW, cellH, ox, oy, loC, lo, txt, tx, Lm, CH, CR, CG, CB, rain, atlas, ax, aSW, aSH, aCols, aRows, aN, flat = {}, count = 0;
+const FONT = '"Cascadia Mono",Consolas,"MS Gothic","Malgun Gothic",monospace';
+const BINS = [[' '], ['.', ',', '`'], [':', ';', "'"], ['-', '~', '^', '"'], ['=', '+', '*', 'x'], ['i', 'l', '!', '1', 't'], ['o', 'c', 'e', 'z', 'n'], ['0', 'O', 'Q', 'D', 'U'], ['8', 'B', '&', '$', 'S'], ['#', '%', '@', 'M', 'W']];
+const RAINCH = 'ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789:.=*+-<>|ZT'.split('');
+/*@@CODES@@*/
+
+/* ---------- 글자 스프라이트 ---------- */
+const LV = [0, 70, 125, 175, 220, 255];
+const qi = v => { let b = 0, d = 999; for (let i = 0; i < 6; i++) { const e = Math.abs(v - LV[i]); if (e < d) { d = e; b = i; } } return b; };
+function resetAtlas() { aSW = cellW + 2; aSH = cellH + 2; aCols = Math.floor(2048 / aSW); aRows = Math.floor(2048 / aSH); aN = 0; flat = {}; atlas = mk(2048, 2048); ax = atlas.getContext('2d'); ax.textAlign = 'center'; ax.textBaseline = 'middle'; ax.font = `bold ${Math.round(cellH * 0.98)}px ${FONT}`; }
+function sprite(ch, r, g, b) {
+  const key = ch + qi(r) + qi(g) + qi(b); let s = flat[key]; if (s) return s;
+  if (aN >= aCols * aRows) resetAtlas();
+  const sx = (aN % aCols) * aSW, sy = Math.floor(aN / aCols) * aSH; aN++;
+  ax.fillStyle = `rgb(${LV[qi(r)]},${LV[qi(g)]},${LV[qi(b)]})`; ax.fillText(ch, sx + aSW / 2, sy + aSH / 2 + cellH * 0.04);
+  return flat[key] = [sx, sy];
+}
+
+/*@@SCENES@@*/
+
+/* ---------- 장면: 코딩 화면 (뒤는 글자 비, 위에 편집기 창) ---------- */
+function sceneCodeBg(g, t) { g.fillStyle = 'rgb(0,5,3)'; g.fillRect(0, 0, W, WH); }
+const SRC = `# pine.lab / render.py - the loop that draws this very screen
+import time, math, random
+from scene import ocean, space, city
+from glyphs import RAMP, EDGE, rain
+
+FPS = 30
+CELL = (13, 26)                 # width x height in px
+SCENES = {1: space, 2: ocean, 3: city, 4: editor}
+
+class Pane:
+    def __init__(self, monitor, scene):
+        self.monitor = monitor
+        self.scene = scene
+        self.grid = Grid(monitor.w // CELL[0], monitor.h // CELL[1])
+
+    def frame(self, t):
+        pixels = self.scene.draw(t)         # rgb canvas, low resolution
+        for cell in self.grid:
+            lum = luminance(pixels[cell])
+            edge = sobel(pixels, cell)
+            if edge > 0.1:                  # edge -> directional glyph
+                cell.glyph = EDGE[orient(edge)]
+            else:
+                cell.glyph = RAMP[int(lum * 9)]
+        rain.apply(self.grid, density=0.13)
+        return self.grid.render()
+
+def luminance(r, g, b):
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+def main():
+    panes = [Pane(m, SCENES[m.number]) for m in displays()]
+    t0 = time.time()
+    while not user_input():
+        t = time.time() - t0
+        for pane in panes:
+            pane.draw(pane.frame(t))
+        time.sleep(1 / FPS)
+
+if __name__ == "__main__":
+    main()
+`;
+const SRC_LINES = SRC.split('\n');
+const TOK = /(#.*$)|("(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?)|(\b\d+(?:\.\d+)?\b)|(\b(?:def|class|return|if|else|elif|for|while|in|import|from|as|with|not|and|or|None|True|False|self|try|except|lambda)\b)|(\b[A-Za-z_]\w*(?=\())|([A-Za-z_]\w*)|(\s+)|([\s\S])/g;
+const TCOL = [null, 'rgb(98,150,124)', 'rgb(255,200,110)', 'rgb(190,155,255)', 'rgb(90,222,255)', 'rgb(130,255,176)', 'rgb(212,236,226)', null, 'rgb(150,205,188)'];
+const tokCache = new Map();
+function tokens(line) {
+  let o = tokCache.get(line); if (o) return o; o = []; TOK.lastIndex = 0; let m;
+  while ((m = TOK.exec(line))) { for (let k = 1; k <= 8; k++) if (m[k] !== undefined) { o.push([m[0], k]); break; } }
+  tokCache.set(line, o); return o;
+}
+const LOGMSG = ['compile  scene/space.js', 'compile  scene/ocean.js', 'compile  scene/city.js', 'bundle   code-multi.html', 'lint     0 errors, 0 warnings', 'test     pane 1 .. ok', 'test     pane 2 .. ok', 'test     pane 3 .. ok', 'test     pane 4 .. ok', 'render   cells=#C  fps=#F', 'deploy   CodeMulti.scr', 'watch    waiting for changes...'];
+function editor(g, t) {
+  const fs = Math.max(13, Math.round(H / 56)), lh = Math.round(fs * 1.55);
+  g.font = `${fs}px ${FONT}`; g.textBaseline = 'middle'; g.textAlign = 'left';
+  const cw = g.measureText('M').width;
+  const wx = Math.round(W * 0.07), wy = Math.round(H * 0.07), ww = Math.round(W * 0.86), wh = Math.round(H * 0.86);
+  const tb = Math.round(lh * 1.5), tabH = Math.round(lh * 1.4), stH = Math.round(lh * 1.25), termH = Math.round(wh * 0.28);
+  const edTop = wy + tb + tabH, termTop = wy + wh - stH - termH, edBot = termTop;
+  g.save();
+  g.beginPath(); g.roundRect(wx, wy, ww, wh, fs * 0.8); g.fillStyle = 'rgba(3,9,7,.9)'; g.fill();
+  g.strokeStyle = 'rgba(90,255,170,.5)'; g.lineWidth = Math.max(1.5, fs * 0.1); g.stroke(); g.clip();
+  // 제목줄
+  g.fillStyle = 'rgba(14,34,26,.95)'; g.fillRect(wx, wy, ww, tb);
+  [['255,95,86', 0], ['255,189,46', 1], ['39,201,63', 2]].forEach(([c, i]) => { g.fillStyle = `rgb(${c})`; g.beginPath(); g.arc(wx + fs * (1.4 + i * 1.5), wy + tb / 2, fs * 0.42, 0, R2); g.fill(); });
+  g.fillStyle = 'rgba(190,240,215,.8)'; g.textAlign = 'center'; g.fillText('render.py  -  pine.lab  -  Code Multi', wx + ww / 2, wy + tb / 2); g.textAlign = 'left';
+  // 탭
+  g.fillStyle = 'rgba(8,20,15,.95)'; g.fillRect(wx, wy + tb, ww, tabH);
+  const tabs = ['render.py', 'scene.py', 'glyphs.py', 'README.md']; let tx0 = wx;
+  tabs.forEach((n, i) => { const w = (n.length + 4) * cw; if (i === 0) { g.fillStyle = 'rgba(3,9,7,1)'; g.fillRect(tx0, wy + tb, w, tabH); g.fillStyle = 'rgb(90,255,170)'; g.fillRect(tx0, wy + tb, w, 2); }
+    g.fillStyle = i === 0 ? 'rgb(214,240,228)' : 'rgba(140,185,165,.75)'; g.fillText(n + (i === 0 ? ' *' : ''), tx0 + cw * 2, wy + tb + tabH / 2); tx0 += w; });
+  // 본문(타이핑)
+  const nL = Math.max(3, Math.floor((edBot - edTop - lh * 0.5) / lh));
+  const rate = 30, cyc = SRC.length / rate + 9, u = mod(t, cyc), pos = Math.min(SRC.length, Math.floor(u * rate));
+  const lines = SRC.slice(0, pos).split('\n'), start = Math.max(0, lines.length - nL), gw = cw * 5, x0 = wx + gw + cw * 1.5, mw = ww * 0.07;
+  g.save(); g.beginPath(); g.rect(wx, edTop, ww - mw, edBot - edTop); g.clip();
+  for (let i = start; i < lines.length; i++) {
+    const y = edTop + lh * 0.6 + (i - start) * lh, last = i === lines.length - 1;
+    if (last) { g.fillStyle = 'rgba(90,255,170,.07)'; g.fillRect(wx, y - lh / 2, ww - mw, lh); }
+    g.fillStyle = last ? 'rgba(190,240,215,.9)' : 'rgba(95,140,120,.7)'; g.textAlign = 'right'; g.fillText(String(i + 1), wx + gw, y); g.textAlign = 'left';
+    let x = x0; for (const [s, k] of tokens(lines[i])) { if (k !== 7) { g.fillStyle = TCOL[k]; g.fillText(s, x, y); } x += s.length * cw; }
+    if (last && (u > cyc - 9 || Math.floor(t * 2) % 2 === 0 || pos < SRC.length)) { g.fillStyle = 'rgb(130,255,176)'; g.fillRect(x + 1, y - lh * 0.42, Math.max(2, cw * 0.18), lh * 0.84); }
+  }
+  g.restore();
+  // 미니맵
+  { const mx = wx + ww - mw, my = edTop; g.fillStyle = 'rgba(6,16,12,.9)'; g.fillRect(mx, my, mw, edBot - my);
+    const sc = Math.max(1.6, Math.min(3, (edBot - my - 6) / SRC_LINES.length)); const upto = Math.min(SRC_LINES.length, lines.length);
+    for (let i = 0; i < upto; i++) { const ln = SRC_LINES[i], n = ln.trim().length; if (!n) continue; const ind = (ln.length - ln.trimStart().length) * sc * 0.9; g.fillStyle = ln.trimStart().startsWith('#') ? 'rgba(98,150,124,.5)' : 'rgba(110,255,176,.38)'; g.fillRect(mx + 6 + ind, my + 3 + i * sc, Math.min(mw - 10 - ind, n * sc * 0.8), Math.max(1, sc * 0.55)); }
+    g.fillStyle = 'rgba(255,255,255,.07)'; g.fillRect(mx, my + 3 + start * sc, mw, nL * sc); }
+  // 터미널
+  g.fillStyle = 'rgba(2,7,5,.96)'; g.fillRect(wx, termTop, ww, termH); g.fillStyle = 'rgba(90,255,170,.35)'; g.fillRect(wx, termTop, ww, 1.5);
+  g.fillStyle = 'rgba(190,240,215,.85)'; g.fillText('TERMINAL', wx + cw * 2, termTop + lh * 0.7); g.fillStyle = 'rgba(120,170,150,.7)'; g.fillText('PROBLEMS 0      OUTPUT      DEBUG CONSOLE', wx + cw * 12, termTop + lh * 0.7);
+  const nT = Math.max(2, Math.floor((termH - lh * 2.1) / lh)), kk = Math.floor(t * 1.4), now = Date.now();
+  for (let j = 0; j < nT; j++) {
+    const idx = kk - (nT - 1) + j; if (idx < 0) continue; const y = termTop + lh * 1.7 + j * lh; let msg = LOGMSG[hash(idx, 5, 9) % LOGMSG.length].replace('#C', String(cols * rows)).replace('#F', String(28 + hash(idx, 1, 2) % 3));
+    const d = new Date(now - (kk - idx) * 714), ts = [d.getHours(), d.getMinutes(), d.getSeconds()].map(v => String(v).padStart(2, '0')).join(':');
+    g.fillStyle = 'rgba(100,150,128,.8)'; g.fillText(ts, wx + cw * 2, y); g.fillStyle = 'rgb(214,240,228)'; g.fillText(msg, wx + cw * 12, y); g.fillStyle = 'rgb(110,255,160)'; g.textAlign = 'right'; g.fillText('ok', wx + ww - cw * 3, y); g.textAlign = 'left';
+  }
+  { const y = termTop + termH - lh * 0.8, p = mod(t * 0.12, 1), bw = cw * 30; g.fillStyle = 'rgb(130,255,176)'; g.fillText('$ build --watch', wx + cw * 2, y); g.fillStyle = 'rgba(90,255,170,.18)'; g.fillRect(wx + cw * 20, y - lh * 0.25, bw, lh * 0.5); g.fillStyle = 'rgb(90,255,170)'; g.fillRect(wx + cw * 20, y - lh * 0.25, bw * p, lh * 0.5); g.fillStyle = 'rgba(190,240,215,.85)'; g.fillText(Math.floor(p * 100) + '%', wx + cw * 20 + bw + cw, y); }
+  // 상태줄
+  { const y = wy + wh - stH; g.fillStyle = 'rgb(12,70,48)'; g.fillRect(wx, y, ww, stH); g.fillStyle = 'rgb(220,250,236)'; const d = new Date(), ln = lines.length, col = lines[lines.length - 1].length + 1;
+    g.fillText('main*    0 errors    0 warnings    Ln ' + ln + ', Col ' + col, wx + cw * 2, y + stH / 2); g.textAlign = 'right';
+    g.fillText('UTF-8    LF    Python 3.12    ' + [d.getHours(), d.getMinutes(), d.getSeconds()].map(v => String(v).padStart(2, '0')).join(':'), wx + ww - cw * 2, y + stH / 2); g.textAlign = 'left'; }
+  g.restore();
+}
+
+/* ---------- 모니터별 장면 설정 ---------- */
+const KINDS = {
+  space: { fn: sceneSpace, tint: [110, 210, 255], name: 'SPACE', hud: t => ['orbit', (408 + Math.floor(t * 3) % 90) + 'km'], code: CODES.ocean, rain: 0.13 },
+  ocean: { fn: sceneOcean, tint: [70, 255, 190], name: 'OCEAN', hud: t => ['depth', (300 + Math.floor(100 * Math.sin(t * 0.07) + t * 0.5) % 900) + 'm'], code: CODES.ocean, rain: 0.13 },
+  city: { fn: sceneCity, tint: [255, 140, 210], name: 'CITY NIGHT', hud: t => ['lights', (3120 + Math.floor(Math.sin(t * 0.3) * 140 + t)) + ' on'], code: CODES.city, rain: 0.11 },
+  code: { fn: sceneCodeBg, tint: [60, 255, 110], name: 'CODE', hud: t => ['build', (1200 + Math.floor(t * 2)) + ' ok'], code: null, rain: 0.42 },
+};
+const ORDER = ['space', 'ocean', 'city', 'code'];   // 윈도우 화면 번호 1,2,3,4 순서
+let panes = [], cells0 = 26000;
+
+function bind(p) { ({ W, WH, H, refM, cols, rows, cellW, cellH, ox, oy, loC, lo, txt, tx, Lm, CH, CR, CG, CB, rain, atlas, ax, aSW, aSH, aCols, aRows, aN, flat } = p); }
+function unbind(p) { p.atlas = atlas; p.ax = ax; p.aSW = aSW; p.aSH = aSH; p.aCols = aCols; p.aRows = aRows; p.aN = aN; p.flat = flat; }
+function makePane(m, kind, cellBase) {
+  const p = { m, kind, W: Math.round(m.w), WH: Math.round(m.h), H: Math.round(m.h) };
+  p.refM = { x: 0, y: 0, w: p.W, h: p.WH };
+  p.cellH = Math.max(cellBase, Math.round(p.H / 80), 11); p.cellW = Math.round(p.cellH * 0.55);
+  p.cols = Math.floor(p.W / p.cellW); p.rows = Math.floor(p.WH / p.cellH); p.ox = (p.W - p.cols * p.cellW) / 2; p.oy = (p.WH - p.rows * p.cellH) / 2;
+  p.loC = mk(p.cols, p.rows); p.lo = p.loC.getContext('2d', { willReadFrequently: true });
+  p.pcv = mk(p.W, p.WH); p.pcx = p.pcv.getContext('2d', { alpha: false });
+  p.txt = mk(p.W, p.WH); p.tx = p.txt.getContext('2d');
+  const n = p.cols * p.rows; p.Lm = new Float32Array(n); p.CH = new Array(n).fill(' '); p.CR = new Uint8Array(n); p.CG = new Uint8Array(n); p.CB = new Uint8Array(n);
+  p.rain = Array.from({ length: p.cols }, () => ({ head: -Math.random() * p.rows * 1.5, speed: 7 + Math.random() * 22, len: 8 + Math.random() * 20, wait: Math.random() * 12 }));
+  p.b1 = mk(p.W / 4, p.WH / 4); p.b2 = mk(p.W / 12, p.WH / 12);
+  bind(p); resetAtlas(); unbind(p);
+  return p;
+}
+function build() {
+  const cw = Math.round(innerWidth), ch = Math.round(innerHeight);
+  cv.width = cw; cv.height = ch;
+  let raw = [[0, 0, cw, ch]];
+  const PRM = Q.get('mons');
+  if (PRM) { const r = PRM.split(';').map(q => q.split(',').map(Number)).filter(q => q.length >= 4 && q.slice(0, 4).every(isFinite)); if (r.length) raw = r; }
+  const sc = cw / Math.max(...raw.map(q => q[0] + q[2]));
+  const mons = raw.map(q => ({ x: Math.round(q[0] * sc), y: Math.round(q[1] * sc), w: Math.round(q[2] * sc), h: Math.round(q[3] * sc), no: q.length > 4 ? q[4] : 0 }));
+  // 화면 번호(1~4)로 장면 배정. 번호가 없거나 겹치면 남은 장면을 순서대로 채움
+  const used = new Set(), kinds = mons.map(m => { const k = m.no >= 1 && m.no <= 4 && !used.has(m.no) ? m.no - 1 : -1; if (k >= 0) used.add(m.no); return k; });
+  let nx = 0; for (let i = 0; i < kinds.length; i++) if (kinds[i] < 0) { while (used.has(nx + 1) && nx < 3) nx++; kinds[i] = nx % 4; used.add(nx + 1); }
+  const area = mons.reduce((s, m) => s + m.w * m.h, 0), cells = parseInt(Q.get('cells')) || cells0;
+  const cellBase = Math.ceil(Math.sqrt(area / (cells * 0.55)));
+  panes = mons.map((m, i) => makePane(m, ORDER[kinds[i]], cellBase)); panes.single = mons.length === 1;
+  if (Q.has('scene')) panes[0].kind = ORDER[parseInt(Q.get('scene')) % 4];
+  if (Q.get('fade') === '0') cv.style.transition = 'none';
+  cv.style.opacity = 1;
+}
+
+/* ---------- 글자 변환 ---------- */
+function toAscii(t, tint, nowS) {
+  const img = lo.getImageData(0, 0, cols, rows).data, n = cols * rows; count = 0;
+  for (let i = 0; i < n; i++) { const p = i * 4; Lm[i] = Math.pow((0.2126 * img[p] + 0.7152 * img[p + 1] + 0.0722 * img[p + 2]) / 255, 0.78); }
+  const tk = Math.floor(nowS * 3);
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+    const i = r * cols + c, l = Lm[i], p = i * 4;
+    const gx = (c < cols - 1 ? Lm[i + 1] : l) - (c > 0 ? Lm[i - 1] : l), gy = (r < rows - 1 ? Lm[i + cols] : l) - (r > 0 ? Lm[i - cols] : l), mag = Math.hypot(gx, gy);
+    let ch;
+    if (mag > 0.1 && l > 0.1) { const o = mod(Math.atan2(gy, gx) + Math.PI / 2, Math.PI); ch = o < 0.39 || o > 2.75 ? '-' : o < 1.18 ? '\\' : o < 1.96 ? '|' : '/'; if (l > 0.55 && ((c * 7 + r * 13 + tk) % 5) === 0) ch = BINS[8][(c + r) % 5]; }
+    else { const bin = Math.min(9, Math.floor(l * 10.2)), arr = BINS[bin]; ch = bin === 0 ? (l > 0.045 ? '.' : ' ') : arr[hash(c, r, bin > 6 ? tk : 0) % arr.length]; }
+    let R = img[p], G = img[p + 1], B = img[p + 2]; const mx = Math.max(R, G, B, 1), sat = (mx - Math.min(R, G, B)) / mx, k = 0.5 + 1.05 * l;
+    R *= k; G *= k; B *= k; const w = clamp(1 - sat * 2.0, 0, 1) * 0.55, tl = Math.min(1, l * 1.5 + 0.18);
+    R = lerp(R, tint[0] * tl, w); G = lerp(G, tint[1] * tl, w); B = lerp(B, tint[2] * tl, w);
+    CH[i] = ch; CR[i] = Math.min(255, R); CG[i] = Math.min(255, G); CB[i] = Math.min(255, B);
+  }
+}
+function applyRain(dt, nowS, density, tint) {
+  for (let c = 0; c < cols; c++) {
+    const q = rain[c]; if (q.wait > 0) { q.wait -= dt; continue; }
+    q.head += q.speed * dt; if (q.head - q.len > rows) { q.head = -Math.random() * 4; q.speed = 7 + Math.random() * 24; q.len = 8 + Math.random() * 22; q.wait = Math.random() * 14 * (1 - density) / Math.max(0.05, density) * 0.4; }
+    const h0 = Math.floor(q.head), tk = Math.floor(nowS * 8);
+    for (let d = 0; d < q.len; d++) { const r = h0 - d; if (r < 0 || r >= rows) continue; const i = r * cols + c, b = 1 - d / q.len, objL = Lm[i];
+      if (d > 0 && objL > 0.38 && b < objL * 1.2) continue;
+      CH[i] = RAINCH[hash(c, r, d === 0 ? tk * 3 : (tk >> 1)) % RAINCH.length];
+      if (d === 0) { CR[i] = 225; CG[i] = 255; CB[i] = 235; } else { const bb = b * b; CR[i] = tint[0] * 0.35 * bb; CG[i] = tint[1] * (0.25 + 0.75 * bb); CB[i] = tint[2] * 0.55 * bb; } }
+  }
+}
+function drawText(nowS, name, label, valTxt, codeStr) {
+  tx.clearRect(0, 0, W, WH); count = 0;
+  for (let r = 0; r < rows; r++) { const y = oy + r * cellH - 1; for (let c = 0; c < cols; c++) { const i = r * cols + c, ch = CH[i]; if (ch === ' ') continue; count++; { const sp = sprite(ch, CR[i], CG[i], CB[i]); tx.drawImage(atlas, sp[0], sp[1], aSW, aSH, ox + c * cellW - 1, y, aSW, aSH); } } }
+  const fs = Math.max(12, Math.round(cellH * 1.05)); tx.font = `${fs}px ${FONT}`; tx.textBaseline = 'top'; tx.textAlign = 'left'; tx.fillStyle = 'rgba(150,255,200,.8)';
+  const x0 = refM.x + fs * 2, y0 = refM.y + fs * 1.6, d = new Date();
+  tx.fillText(`scene ${name}   ${label} ${valTxt}   chars ${count}`, x0, y0);
+  tx.textAlign = 'right'; tx.fillText(String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'), refM.x + refM.w - fs * 2, y0);
+  if (codeStr) {
+    const pos = Math.floor(nowS * 38) % (codeStr.length + 260), shown = codeStr.slice(0, Math.min(pos, codeStr.length)), lines = shown.split('\n').slice(-12);
+    tx.textAlign = 'left'; tx.fillStyle = 'rgba(120,255,170,.5)'; const cy = refM.y + refM.h - fs * 1.5 * (lines.length + 1.4);
+    lines.forEach((ln, k) => tx.fillText(ln + (k === lines.length - 1 && Math.floor(nowS * 2) % 2 ? '▌' : ''), x0, cy + k * fs * 1.5));
+  }
+}
+
+/* ---------- 프레임 ---------- */
+const sl = mk(1, 3); sl.getContext('2d').fillStyle = 'rgba(0,0,0,.16)'; sl.getContext('2d').fillRect(0, 0, 1, 1);
+const vig = mk(512, 288); { const g = vig.getContext('2d'), gr = g.createRadialGradient(256, 144, 120, 256, 144, 320); gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(1, 'rgba(0,0,0,.65)'); g.fillStyle = gr; g.fillRect(0, 0, 512, 288); }
+function renderPane(p, t, dt) {
+  bind(p);
+  const K = KINDS[p.kind];
+  lo.setTransform(cols / W, 0, 0, rows / WH, 0, 0); lo.globalAlpha = 1; lo.globalCompositeOperation = 'source-over'; K.fn(lo, t);
+  toAscii(t, K.tint, t); applyRain(dt, t, K.rain, K.tint);
+  const hd = K.hud(t); drawText(t, K.name, hd[0], hd[1], K.code);
+  const g = p.pcx; g.globalCompositeOperation = 'source-over'; g.fillStyle = '#000'; g.fillRect(0, 0, W, WH);
+  g.globalAlpha = 0.18; g.imageSmoothingEnabled = true; g.drawImage(loC, 0, 0, W, WH); g.globalAlpha = 1; g.drawImage(txt, 0, 0);
+  if (p.kind === 'code') editor(g, t);
+  { const b1 = p.b1, b2 = p.b2, g1 = b1.getContext('2d'), g2 = b2.getContext('2d');
+    g1.clearRect(0, 0, b1.width, b1.height); g1.drawImage(p.pcv, 0, 0, b1.width, b1.height);
+    g2.filter = 'blur(2px)'; g2.clearRect(0, 0, b2.width, b2.height); g2.drawImage(b1, 0, 0, b2.width, b2.height); g2.filter = 'none';
+    g.save(); g.imageSmoothingQuality = 'high'; g.globalCompositeOperation = 'lighter'; g.globalAlpha = 0.3; g.drawImage(b1, 0, 0, W, WH); g.globalAlpha = 0.5; g.drawImage(b2, 0, 0, W, WH); g.restore(); }
+  if (!p.scan) p.scan = g.createPattern(sl, 'repeat');
+  g.fillStyle = p.scan; g.fillRect(0, 0, W, WH); g.drawImage(vig, 0, 0, W, WH);
+  unbind(p);
+  cx.drawImage(p.pcv, p.m.x, p.m.y);
+}
+let t0 = performance.now(), lastTick = 0, perfAcc = 0, perfN = 0, tickN = 0, slow = false;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - lastTick < 33) return;
+  const dt = Math.min(0.1, (now - lastTick) / 1000); lastTick = now;
+  const t = (now - t0) / 1000 + (parseFloat(Q.get('t')) || 0), ps = performance.now();
+  if (panes.single && !Q.has('scene')) panes[0].kind = ORDER[Math.floor(t / 60) % 4];   // 모니터 1대면 장면을 돌려가며 보여줌
+  // 느린 PC 대비: 프레임이 오래 걸리면 모니터를 번갈아 가며(절반씩) 그린다
+  tickN++; panes.forEach((p, i) => { if (!slow || (i + tickN) % 2 === 0) renderPane(p, t, dt * (slow ? 2 : 1)); });
+  perfAcc += performance.now() - ps; if (++perfN >= 30) { const avg = perfAcc / perfN; slow = avg > (slow ? 20 : 30); if (Q.has('perf')) document.title = 'ms/frame ' + avg.toFixed(1) + (slow ? ' slow' : ''); perfAcc = 0; perfN = 0; }
+}
+let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(build, 400); });
+build(); requestAnimationFrame(frame);
+})();
+</script></body></html>

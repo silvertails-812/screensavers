@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>__TITLE__</title>
+<!-- ASCII City 2: 장면을 명암 있는 그림으로 먼저 그리고(캔버스, 칸당 2x3 표본),
+     칸마다 밝기·색·윤곽 방향을 글자로 바꿔 ASCII Reef(MIT, github.com/a0s/ascii-reef)의 합성 셰이더로 보여 준다.
+     장면: 0 빌딩숲 원경 / 1 달빛 바다 / 2 횡단보도 / 3 터널.
+     ?scene=0..3 고정, ?swap=초 교대 간격(기본 150), ?phase=초 횡단보도 신호, ?mons=x,y,w,h;... 모니터 배치 -->
+<style>
+@font-face { font-family: "JetBrains Mono"; font-weight: 500; src: url(data:font/woff2;base64,__FONT_B64__) format("woff2"); }
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+canvas { position: absolute; display: block; transition: opacity 1.2s; }
+</style>
+</head>
+<body>
+<script>
+'use strict';
+const FONT = '"JetBrains Mono", Consolas, monospace';
+const GLOW = 0.34, HALO_GAIN = 3.2, BACK = 0.8, CUT = 0.3;
+const ROWS = 72;                       // 화면 세로 글자 줄 수 (촘촘함)
+const RAMP = ".:-;=+ilt1fjoaO08%#@";
+const RAMP_CODES = [...RAMP].map(c => c.charCodeAt(0) - 32);
+const EDGE = { '|': 92, '_': 63, '-': 13, '/': 15, '\\': 60 };
+const { floor, round, sin, cos, exp, abs, min, max, sqrt, pow, atan2, PI } = Math;
+
+const VERTEX = `#version 300 es
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(p * 2.0 - 1.0, 0, 1);
+}`;
+const FRAGMENT = `#version 300 es
+precision highp float; precision highp int;
+uniform highp sampler2D cells, halo, backdrop, atlas;
+uniform vec2 canvas, origin;
+uniform ivec2 tile;
+uniform vec3 top, deep;
+uniform float glow;
+out vec4 color;
+void main() {
+    vec2 frag = vec2(gl_FragCoord.x, canvas.y - gl_FragCoord.y);
+    vec2 uv = frag / canvas, v = uv - vec2(0.5, 0.42);
+    vec3 col = mix(top, deep, smoothstep(0.0, 0.9, uv.y)) * (1.0 - 0.55 * dot(v, v));
+    vec2 px = frag - origin, cf = px / vec2(tile);
+    vec2 guv = cf / vec2(textureSize(cells, 0));
+    col += texture(backdrop, guv).rgb + glow * texture(halo, guv).rgb;
+    ivec2 ci = ivec2(floor(cf));
+    vec4 c = texelFetch(cells, ci, 0);
+    int i = int(c.a * 255.0 + 0.5);
+    if (i > 0) col = mix(col, c.rgb, texelFetch(atlas, ivec2(i % 16, i / 16) * tile + ivec2(px) - ci * tile, 0).a);
+    color = vec4(col, 1);
+}`;
+
+function shader(gl, type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function atlas(cw, ch) {
+  const sheet = document.createElement('canvas');
+  sheet.width = 16 * cw; sheet.height = 6 * ch;
+  const c = sheet.getContext('2d');
+  c.font = `500 100px ${FONT}`;
+  const size = 100 * cw / c.measureText('0').width;
+  c.font = `500 ${size}px ${FONT}`;
+  const m = c.measureText('0');
+  const ascent = m.fontBoundingBoxAscent ?? size * 0.95, descent = m.fontBoundingBoxDescent ?? size * 0.25;
+  const baseline = round((ch + ascent - descent) / 2);
+  c.fillStyle = '#fff';
+  for (let i = 1; i < 95; i++) {
+    const x = (i % 16) * cw, y = floor(i / 16) * ch;
+    c.save(); c.beginPath(); c.rect(x, y, cw, ch); c.clip();
+    c.fillText(String.fromCharCode(32 + i), x, y + baseline);
+    c.restore();
+  }
+  return sheet;
+}
+function blur(a, t, C, R, r) {
+  const k = 1 / (2 * r + 1);
+  for (let y = 0; y < R; y++) for (let c = 0; c < 3; c++) {
+    const row = y * C; let s = 0;
+    for (let x = -r; x <= r; x++) s += a[(row + min(max(x, 0), C - 1)) * 3 + c];
+    for (let x = 0; x < C; x++) {
+      t[(row + x) * 3 + c] = s * k;
+      s += a[(row + min(x + r + 1, C - 1)) * 3 + c] - a[(row + max(x - r, 0)) * 3 + c];
+    }
+  }
+  for (let x = 0; x < C; x++) for (let c = 0; c < 3; c++) {
+    let s = 0;
+    for (let y = -r; y <= r; y++) s += t[(min(max(y, 0), R - 1) * C + x) * 3 + c];
+    for (let y = 0; y < R; y++) {
+      a[(y * C + x) * 3 + c] = s * k;
+      s += t[(min(y + r + 1, R - 1) * C + x) * 3 + c] - t[(max(y - r, 0) * C + x) * 3 + c];
+    }
+  }
+}
+function rng(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const hash = (x, y) => { const s = sin(x * 127.1 + y * 311.7) * 43758.5453; return s - floor(s); };
+const pick = (r, a) => a[floor(r() * a.length)];
+const lerp = (a, b, f) => a + (b - a) * f;
+const mix3 = (a, b, f) => [lerp(a[0], b[0], f), lerp(a[1], b[1], f), lerp(a[2], b[2], f)];
+const rgba = (c, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+const mul = (c, f) => [c[0] * f, c[1] * f, c[2] * f];
+
+// 더하기 빛(부드러운 원)
+function glow(x, cx, cy, rad, col, a) {
+  if (rad <= 0 || a <= 0) return;
+  const g = x.createRadialGradient(cx, cy, 0, cx, cy, rad);
+  g.addColorStop(0, rgba(col, a)); g.addColorStop(0.35, rgba(col, a * 0.35)); g.addColorStop(1, rgba(col, 0));
+  const o = x.globalCompositeOperation; x.globalCompositeOperation = 'lighter';
+  x.fillStyle = g; x.fillRect(cx - rad, cy - rad, rad * 2, rad * 2);
+  x.globalCompositeOperation = o;
+}
+function ellipseGlow(x, cx, cy, rx, ry, col, a) {
+  x.save(); x.translate(cx, cy); x.scale(1, ry / rx); glow(x, 0, 0, rx, col, a); x.restore();
+}
+function poly(x, pts, fill) { x.beginPath(); x.moveTo(pts[0], pts[1]); for (let i = 2; i < pts.length; i += 2) x.lineTo(pts[i], pts[i + 1]); x.closePath(); x.fillStyle = fill; x.fill(); }
+function vgrad(x, y0, y1, stops) { const g = x.createLinearGradient(0, y0, 0, y1); stops.forEach(([o, c]) => g.addColorStop(o, c)); return g; }
+
+// ---------- 글자 화면 ----------
+class Board {
+  constructor(canvas) {
+    this.canvas = canvas;
+    const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false });
+    if (!gl) throw new Error('WebGL2 없음');
+    this.gl = gl;
+    const p = gl.createProgram();
+    gl.attachShader(p, shader(gl, gl.VERTEX_SHADER, VERTEX));
+    gl.attachShader(p, shader(gl, gl.FRAGMENT_SHADER, FRAGMENT));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    gl.useProgram(p);
+    this.at = (n) => gl.getUniformLocation(p, n);
+    ['cells', 'halo', 'backdrop', 'atlas'].forEach((name, i) => {
+      const smooth = name === 'halo' || name === 'backdrop' ? gl.LINEAR : gl.NEAREST;
+      const t = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, smooth);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, smooth);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.uniform1i(this.at(name), i);
+    });
+    gl.uniform1f(this.at('glow'), GLOW);
+    gl.uniform3fv(this.at('top'), [0, 0, 0]); gl.uniform3fv(this.at('deep'), [0, 0, 0]);
+    this.w = this.h = 0;
+  }
+  fit() {
+    const scale = min(window.devicePixelRatio || 1, 2);
+    const w = round(this.canvas.clientWidth * scale), h = round(this.canvas.clientHeight * scale);
+    if (w === this.w && h === this.h) return false;
+    if (w < 32 || h < 32) return false;
+    const { gl, canvas } = this;
+    this.w = canvas.width = w; this.h = canvas.height = h;
+    const ch = max(8, round(h / ROWS)), cw = max(5, round(ch * 0.58));
+    const C = this.C = floor(w / cw), R = this.R = floor(h / ch), N = C * R;
+    this.cells = new Uint8ClampedArray(N * 4);
+    this.halo = new Uint8ClampedArray(N * 4);
+    this.back = new Uint8ClampedArray(N * 4);
+    this.e = new Float32Array(N * 3); this.t3 = new Float32Array(N * 3); this.bd = new Float32Array(N * 3);
+    this.sw = C * 2; this.sh = R * 3;
+    const cv = document.createElement('canvas'); cv.width = this.sw; cv.height = this.sh;
+    this.ctx = cv.getContext('2d', { willReadFrequently: true });
+    this.ctx.setTransform(this.sw / w, 0, 0, this.sh / h, 0, 0);
+    gl.viewport(0, 0, w, h);
+    gl.uniform2f(this.at('canvas'), w, h);
+    gl.uniform2f(this.at('origin'), floor((w - C * cw) / 2), floor((h - R * ch) / 2));
+    gl.uniform2i(this.at('tile'), cw, ch);
+    for (let i = 0; i < 3; i++) {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, C, R, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
+    gl.activeTexture(gl.TEXTURE0 + 3);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas(cw, ch));
+    return true;
+  }
+  // 같은 크기·같은 좌표계(화면 픽셀)의 그림판
+  layer() {
+    const c = document.createElement('canvas'); c.width = this.sw; c.height = this.sh;
+    const x = c.getContext('2d'); x.setTransform(this.sw / this.w, 0, 0, this.sh / this.h, 0, 0);
+    return [c, x];
+  }
+  // 그림 → 글자
+  raster() {
+    const { C, R, sw, cells, e, bd } = this;
+    cells.fill(0); e.fill(0);
+    const d = this.ctx.getImageData(0, 0, sw, this.sh).data;
+    for (let cy = 0; cy < R; cy++) for (let cx = 0; cx < C; cx++) {
+      let r = 0, g = 0, b = 0, l0 = 0, l1 = 0, t0 = 0, t2 = 0, lmax = 0;
+      for (let sy = 0; sy < 3; sy++) {
+        const row = ((cy * 3 + sy) * sw + cx * 2) * 4;
+        for (let sx = 0; sx < 2; sx++) {
+          const k = row + sx * 4, R_ = d[k], G = d[k + 1], B = d[k + 2];
+          r += R_; g += G; b += B;
+          const L = 0.299 * R_ + 0.587 * G + 0.114 * B;
+          if (sx === 0) l0 += L; else l1 += L;
+          if (sy === 0) t0 += L; else if (sy === 2) t2 += L;
+          if (L > lmax) lmax = L;
+        }
+      }
+      r /= 6; g /= 6; b /= 6;
+      const i = cy * C + cx, j = i * 3;
+      bd[j] = r * BACK; bd[j + 1] = g * BACK; bd[j + 2] = b * BACK;
+      const L = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+      let Lp = pow(L, 0.55) + (hash(cx, cy) - 0.5) * 0.05;
+      if (Lp < CUT) continue;
+      const gx = (l1 - l0) / 765, gy = (t2 - t0) / 510;
+      const ax = abs(gx), ay = abs(gy), hi = max(l0, l1, t0 * 1.5, t2 * 1.5) / 765;
+      let code;
+      if (ax + ay > 0.24 && hi > 0.45) code = ax > 2 * ay ? EDGE['|'] : ay > 2 * ax ? (gy > 0 ? EDGE['_'] : EDGE['-']) : (gx * gy > 0 ? EDGE['/'] : EDGE['\\']);
+      else code = RAMP_CODES[min(RAMP_CODES.length - 1, max(0, floor((Lp - CUT) / (1 - CUT) * RAMP_CODES.length)))];
+      const boost = 1.25 + 0.9 * (1 - L);
+      const cr = r * boost, cg = g * boost, cb = b * boost;
+      const q = i * 4;
+      cells[q] = cr; cells[q + 1] = cg; cells[q + 2] = cb; cells[q + 3] = code;
+      if (L > 0.42) { const f = (L - 0.35) * 1.4; e[j] += min(255, cr) * f; e[j + 1] += min(255, cg) * f; e[j + 2] += min(255, cb) * f; }
+    }
+  }
+  put(x, y, ch, col, glw = 0) {
+    x = round(x); y = round(y);
+    if (x < 0 || y < 0 || x >= this.C || y >= this.R) return;
+    const code = ch.charCodeAt(0) - 32, i = y * this.C + x, q = i * 4;
+    if (code <= 0) { this.cells[q + 3] = 0; return; }
+    this.cells[q] = col[0]; this.cells[q + 1] = col[1]; this.cells[q + 2] = col[2]; this.cells[q + 3] = code;
+    if (glw) { this.e[i * 3] += col[0] * glw; this.e[i * 3 + 1] += col[1] * glw; this.e[i * 3 + 2] += col[2] * glw; }
+  }
+  text(x, y, s, col, glw = 0) { for (let i = 0; i < s.length; i++) if (s[i] !== ' ') this.put(x + i, y, s[i], col, glw); }
+  cellX(px) { return px / this.w * this.C; }
+  cellY(py) { return py / this.h * this.R; }
+  flush() {
+    const { gl, C, R, e, t3, bd, halo, back } = this, N = C * R;
+    blur(e, t3, C, R, 1); blur(e, t3, C, R, 2);
+    for (let i = 0; i < N; i++) {
+      const k = i * 3, j = i * 4;
+      halo[j] = e[k] * HALO_GAIN; halo[j + 1] = e[k + 1] * HALO_GAIN; halo[j + 2] = e[k + 2] * HALO_GAIN;
+      back[j] = bd[k]; back[j + 1] = bd[k + 1]; back[j + 2] = bd[k + 2];
+    }
+    const layers = [this.cells, halo, back];
+    for (let i = 0; i < 3; i++) {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, C, R, gl.RGBA, gl.UNSIGNED_BYTE, layers[i]);
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+}
+
+const WIN = [[255, 196, 120], [255, 220, 170], [200, 220, 255], [255, 238, 215], [255, 172, 92]];
+const NEON = [[255, 70, 150], [70, 220, 255], [255, 196, 70], [130, 255, 140], [190, 110, 255], [255, 110, 60]];
+const PAINT = [[170, 30, 34], [30, 60, 140], [190, 190, 198], [40, 40, 46], [200, 150, 40], [30, 110, 80], [120, 124, 134], [230, 230, 236]];
+
+function stars(x, r, w, y1, n, u, avoid) {
+  for (let k = 0; k < n; k++) {
+    const sx = r() * w, sy = pow(r(), 1.4) * y1;
+    if (avoid && avoid(sx, sy)) continue;
+    const s = (0.8 + r() * 1.6) * u, a = 0.25 + r() * 0.75;
+    x.fillStyle = rgba([205, 215, 255], a); x.fillRect(sx, sy, s * 1.7, s * 1.7);
+    if (r() < 0.06) glow(x, sx, sy, 9 * u, [180, 200, 255], 0.5);
+  }
+}
+
+/*SCENES*/
+const q = new URLSearchParams(location.search);
+const SWAP = Number(q.get('swap') || 150) * 1000;
+const FIXED = q.has('scene') ? Number(q.get('scene')) : -1;
+function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+
+(async () => {
+  await document.fonts.load('500 20px "JetBrains Mono"');
+  const rects = (q.get('mons') || '').split(';').filter(Boolean).map(s => s.split(',').map(Number));
+  if (!rects.length) rects.push(null);
+  const boards = rects.map(rc => {
+    const c = document.createElement('canvas');
+    if (rc) Object.assign(c.style, { left: rc[0] + 'px', top: rc[1] + 'px', width: rc[2] + 'px', height: rc[3] + 'px' });
+    else Object.assign(c.style, { left: 0, top: 0, width: '100%', height: '100%' });
+    document.body.appendChild(c);
+    const b = new Board(c); b.kind = -1; b.scene = null;
+    return b;
+  });
+  function deal() {
+    let order;
+    for (let tries = 0; tries < 50; tries++) {
+      order = shuffle(boards.map((_, i) => i % 4));
+      if (boards.length === 1) order = [floor(Math.random() * 4)];
+      if (boards.every((b, i) => b.kind !== order[i])) break;
+    }
+    boards.forEach((b, i) => { b.kind = FIXED >= 0 ? FIXED : order[i]; b.scene = null; });
+  }
+  deal();
+  if (FIXED < 0) setInterval(() => {
+    boards.forEach(b => b.canvas.style.opacity = 0);
+    setTimeout(() => { deal(); boards.forEach(b => b.canvas.style.opacity = 1); }, 1300);
+  }, SWAP);
+  let last = 0;
+  function tick(now) {
+    requestAnimationFrame(tick);
+    if (last && now - last < 1000 / 30 - 4) return;
+    const dt = last ? min(0.1, (now - last) / 1000) : 1 / 30;
+    last = now;
+    for (const b of boards) {
+      try {
+        if (b.fit() || !b.scene) {
+          const s = new SCENES[b.kind]();
+          s.init(b, rng((Math.random() * 2 ** 31) | 0));
+          for (let k = 0; k < 600; k++) s.update(1 / 20);
+          b.scene = s;
+        }
+        b.scene.update(dt);
+        b.scene.paint(b.ctx);
+        b.raster();
+        b.scene.overlay && b.scene.overlay(b);
+        b.flush();
+      } catch (e) { console.error(e); }
+    }
+  }
+  requestAnimationFrame(tick);
+})().catch(e => { document.body.style.color = '#888'; document.body.textContent = '__TITLE__ 오류: ' + e; });
+</script>
+</body>
+</html>
